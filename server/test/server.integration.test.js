@@ -891,6 +891,15 @@ test('admin notifications can configure templates and send custom pushes', async
     }));
     assert.equal(saved.config.types.turn.title, 'Nine Below turn');
 
+    const send = audience => fetch(`${baseUrl}/admin/api/notifications/send`, {
+      method: 'POST', headers: adminHeaders(admin),
+      body: JSON.stringify({ title: 'Audience test', body: 'Test only', reason: 'Check targeting', ...audience }),
+    });
+    for (const audience of [{}, { target: '  ' }, { confirmBroadcast: 'true' }, { target: player.user.userId, confirmBroadcast: true }]) {
+      assert.equal((await send(audience)).status, 400);
+    }
+    assert.equal((await send({ target: 'unknown-player' })).status, 404);
+
     const sent = await json(await fetch(`${baseUrl}/admin/api/notifications/send`, {
       method: 'POST',
       headers: adminHeaders(admin),
@@ -906,6 +915,9 @@ test('admin notifications can configure templates and send custom pushes', async
 
     const outbox = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
     assert.ok(outbox.messages.some(message => message.title === 'Test broadcast' && message.to === 'ExponentPushToken[custom-token-one]'));
+    assert.equal(outbox.messages.length, 1);
+    const broadcast = await json(await send({ confirmBroadcast: true }));
+    assert.equal(broadcast.queued, 1);
   }, { PUSH_TEST_MODE: '1', SEED_ADMIN_ACCOUNT: '1' });
 });
 

@@ -1,6 +1,41 @@
 # Nine Below Internal Testing Checklist
 
-## Latest Nine Below Google Play build
+## Current beta candidates — 21 December 2026
+
+Both candidates are version **0.1.0**, package/bundle ID `com.potterwell.ninebelow`, client source `1795e0ae53e9d76286167262af1baf6c87a77c78`. These are builds, not store releases. Last observed tester versions: Android 63 and iOS 7. Recheck the consoles before changing any release policy.
+
+| Destination | Candidate | Profile | Artifact |
+| --- | --- | --- | --- |
+| Google Play closed testing (Alpha) | [64](https://expo.dev/accounts/nemoclown/projects/golf9/builds/74db8435-949f-4939-a354-1db14cf95e08) | playtest | AAB, not an APK |
+| App Store Connect → TestFlight | [8](https://expo.dev/accounts/nemoclown/projects/golf9/builds/facd08c6-da26-427d-8bd5-5eb7e3a9040f) | testflight | App Store IPA, not ad hoc |
+
+Do not submit, send invites or raise required versions until the owner approves that step. Both profiles point to **live** accounts, not isolated staging. For external iOS testing verify processing, beta review, group assignment and availability. Public-store release is a later, separate decision.
+
+## Repeatable checks
+
+Use a clean checkout with Node 22.18+ (22.x). The [workflow](../.github/workflows/verify.yml) checks pushes and pull requests with no live credentials or deployment step. Root dependencies provide the Railway schema imported by server tests. From the project root:
+
+```sh
+npm ci --include=dev
+npm --prefix server ci --include=dev
+npm --prefix client ci --include=dev
+npm --prefix server test
+npm --prefix client test
+npm --prefix client run lint
+npm --prefix client run typecheck
+npm --prefix client run verify-deps
+npm run build:web
+```
+
+## Push readiness
+
+1. Android requires the **client** file from Firebase project `nine-below` for the exact package above. Set the EAS project file variable `GOOGLE_SERVICES_JSON` in the intended environment. Preview covers playtest and TestFlight; verify production separately. Android pre-install rejects absent, mismatched or service-account files. Do not commit credentials or place a private sender key in this variable.
+2. Separately check EAS Credentials → Android → FCM V1 for the same app/project. An authorized administrator must provision the [sender credential](https://docs.expo.dev/push-notifications/fcm-credentials/) if missing. Do not use a Play upload key or broadly privileged Firebase admin credentials. If key creation is restricted, stop for an approved policy decision. iOS uses APNs, not the Android sender.
+3. After approved distribution, cold launch on each physical phone, sign in with a dedicated tester account, allow notifications and enable turn alerts. Confirm registration under Admin → Notifications. Use one player with just the intended phone registered. **Never leave the target blank**, especially on older servers where it means broadcast. Use only a non-sensitive test message and an audit reason.
+4. Verify receipt on the locked phone, then background during an online game and confirm a single turn alert. Revoke OS permission, resume the app and check registration removal. Re-enable OS permission and resume. Disable alerts in-game, cold restart and verify opt-out persists. Test sign-out and account switching. Stop if the wrong player is reached, alerts duplicate, or launch/login fails.
+5. After the server change is deployed, Admin → Health → Notifications & Support shows [Expo receipt](https://docs.expo.dev/push-notifications/sending-notifications/) counts since startup. Checking begins after 15 minutes. Missing receipts retry with backoff for up to 24 hours; the in-memory queue caps at 10,000 and resets on deploy. An accepted receipt is not proof of display. Check credentials on InvalidCredentials or MismatchSenderId; DeviceNotRegistered retires only the matching registration.
+
+## Historical Google Play build 62
 - Package prepared and submitted to Google Play: `2026-10-30`
 - Package: `com.potterwell.ninebelow`
 - App version: `0.1.0`
@@ -34,6 +69,7 @@
 - Before public release, capture and visually verify real tablet and foldable screenshots rather than resizing phone screenshots.
 
 ## Build channels
+- Google Play closed testing: `eas build --platform android --profile playtest` (AAB).
 - iOS TestFlight: `eas env:exec preview 'eas build --platform ios --profile testflight'` (store IPA, not the internal staging profile)
 - Android internal testing APK: `eas build --platform android --profile staging`
 - Production candidates: `eas build --platform all --profile production`

@@ -7,7 +7,7 @@ This is the repeatable path for letting invited testers play Nine Below from any
 - Pre-alpha API and sockets: `https://ninebelow.potterwell.com`
 - Pre-alpha admin console: `https://ninebelow.potterwell.com/admin`
 
-The staging mobile build, admin console, Socket.IO server, accounts, coins, clubs, shop, ranked, wagers, and results all need to point at the same hosted backend and the same database.
+The staging, playtest and TestFlight profiles share the live service. They are not isolated sandboxes. Use an isolated database, synthetic data and non-delivering message sinks for rehearsals.
 
 ## Railway Backend Hosting
 
@@ -120,7 +120,7 @@ The public signup page is `https://ninebelow.potterwell.com/early-access`. Regis
 Before opening it:
 
 1. Configure SMTP with `donotreply@potterwell.com` as the authenticated sender and reply-to address, plus SPF, DKIM, and DMARC records. Monitor the authenticated Support Inbox. Only after verifying direct delivery to a separate, monitored mailbox, set `SUPPORT_INBOX_EMAIL=support@potterwell.com` for reference-only alerts. Other values and admin recovery addresses disable alerts. Keep all recovery addresses separate.
-2. Configure both early-access secrets and the Potterwell postal address.
+2. Configure both early-access secrets. A verified Potterwell postal address is a separate requirement for campaign delivery.
 3. Leave `EARLY_ACCESS_CAMPAIGN_EMAIL_ENABLED=0` while testing confirmation, preferences, and unsubscribe with staff addresses.
 4. In Admin Console > Early Access, confirm every readiness indicator is green and open registration with an audit reason.
 5. Keep `REQUIRE_INVITE_CODE=1` before scheduling an access campaign. Selection/onboarding campaigns can run before the game invite gate is enabled.
@@ -149,11 +149,12 @@ npx eas build --platform android --profile staging
 
 Send the EAS internal install link to 2-5 smoke testers first. After the smoke test is clean, send it to 10-25 trusted testers.
 
-For iOS, use TestFlight once the Apple developer account and app record are ready:
+For store testing, see the [release checklist](internal-testing.md). Use an AAB for Google Play and the store-signed TestFlight profile for Apple, not the ad hoc staging IPA:
 
 ```bash
 cd client
-npx eas build --platform ios --profile staging
+npx --yes eas-cli@latest build --platform android --profile playtest
+npx --yes eas-cli@latest env:exec preview 'eas build --platform ios --profile testflight'
 ```
 
 TestFlight external testers require Apple beta review.

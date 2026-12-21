@@ -557,9 +557,12 @@
           </div>
           <form id="customNotificationForm" class="panel compact">
             <h3>Send Custom Push</h3>
-            <input name="target" placeholder="Optional user id or display name; leave blank for all registered devices" />
-            <input name="title" placeholder="Notification title" required />
-            <textarea name="body" rows="3" placeholder="Notification message" required></textarea>
+            <label>Player ID or display name
+              <input name="target" maxlength="80" required placeholder="One player, all their registered devices" />
+            </label>
+            <label class="checkline"><input type="checkbox" name="broadcast" autocomplete="off" /> Broadcast to all active players with notifications enabled</label>
+            <input name="title" maxlength="80" placeholder="Notification title" required />
+            <textarea name="body" maxlength="180" rows="3" placeholder="Notification message" required></textarea>
             <input name="campaignId" placeholder="Optional campaign id" />
             <input name="reason" placeholder="Required audit reason" required />
             <button type="submit">Send Push</button>

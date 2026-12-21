@@ -244,7 +244,13 @@ function bindConsoleActions() {
   document.querySelector('#economyConfigEditor').addEventListener('submit', saveEconomyConfig);
   document.querySelector('#loadNotifications').addEventListener('click', loadNotifications);
   document.querySelector('#notificationConfigEditor').addEventListener('submit', saveNotificationConfig);
-  document.querySelector('#customNotificationForm').addEventListener('submit', sendCustomNotification);
+  const pushForm = document.querySelector('#customNotificationForm');
+  pushForm.addEventListener('submit', sendCustomNotification);
+  pushForm.elements.broadcast.addEventListener('change', () => {
+    const fields = pushForm.elements;
+    fields.target.disabled = fields.broadcast.checked;
+    pushForm.querySelector('button[type=submit]').textContent = fields.broadcast.checked ? 'Review Broadcast' : 'Send Push';
+  });
   document.querySelector('#loadLiveOps').addEventListener('click', loadLiveOps);
   document.querySelector('#liveOpsFeatureSearch').addEventListener('input', renderLiveOpsTree);
   document.querySelector('#liveOpsEditor').addEventListener('submit', publishLiveOps);
@@ -1802,27 +1808,35 @@ async function saveNotificationConfig(event) {
 async function sendCustomNotification(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  const fields = form.elements;
+  const submit = form.querySelector('button[type=submit]');
+  if (submit.disabled) return;
+  const broadcast = fields.broadcast.checked;
   const payload = {
-    target: form.target.value.trim(),
-    title: form.title.value.trim(),
-    body: form.body.value.trim(),
-    campaignId: form.campaignId.value.trim(),
-    reason: form.reason.value.trim(),
+    target: broadcast ? '' : fields.target.value.trim(),
+    title: fields.title.value.trim(),
+    body: fields.body.value.trim(),
+    campaignId: fields.campaignId.value.trim(),
+    reason: fields.reason.value.trim(),
   };
-  if (!payload.reason) {
-    alert('Reason is required.');
-    return;
+  if (!broadcast && !payload.target) return alert('Enter a player ID or display name.');
+  if (!payload.reason || !payload.title || !payload.body) return alert('Title, message and reason are required.');
+  if (broadcast) {
+    if (!confirm(`Send to ALL active players with registered devices? This cannot be recalled.\n\n${payload.title}\n${payload.body}`)) return;
+    payload.confirmBroadcast = true;
   }
-  const result = await api('/notifications/send', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  form.title.value = '';
-  form.body.value = '';
-  form.campaignId.value = '';
-  form.reason.value = '';
-  status(`Push queued for ${result.queued}/${result.targetedUsers} registered players.`, 'ok');
-  await loadNotifications();
+  submit.disabled = true;
+  try {
+    const result = await api('/notifications/send', { method: 'POST', body: JSON.stringify(payload) });
+    form.reset();
+    fields.target.disabled = false;
+    submit.textContent = 'Send Push';
+    status(result.queued ? `Push queued for ${result.queued} of ${result.targetedUsers} players. Delivery is not confirmed.` : 'No push queued. Check notification settings and device registrations.', result.queued ? 'ok' : 'muted');
+  } catch (error) {
+    status(error.message, 'error');
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 const LIVE_OPS_STATE_LABELS = {

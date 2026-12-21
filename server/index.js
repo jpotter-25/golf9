@@ -6735,6 +6735,10 @@ app.post('/admin/api/notifications/send', requireAdmin(adminStore, 'notification
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Audit reason is required.' });
   const targetInput = cleanPushText(req.body?.targetUserId || req.body?.target || '', 80);
+  const broadcast = req.body?.confirmBroadcast === true;
+  if (broadcast === Boolean(targetInput)) {
+    return res.status(400).json({ error: 'Choose one player or explicitly confirm a broadcast, not both.' });
+  }
   const target = targetInput ? findUserByIdentifier(targetInput) : null;
   if (targetInput && !target) return res.status(404).json({ error: 'Target user not found.' });
   const result = queueAdminCustomPush({
@@ -6748,6 +6752,7 @@ app.post('/admin/api/notifications/send', requireAdmin(adminStore, 'notification
   if (result.error) return res.status(400).json({ error: result.error });
   writeAudit(adminStore, req, req.admin.admin, 'admin.notifications.custom.send', { userId: target?.userId || null }, {
     reason,
+    broadcast,
     title: cleanPushText(req.body?.title, 80),
     targetedUsers: result.targetedUsers,
     queued: result.queued,

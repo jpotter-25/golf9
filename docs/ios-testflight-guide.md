@@ -1,8 +1,8 @@
 # Nine Below: iOS and TestFlight setup guide
 
-Prepared September 21, 2026; release status updated September 24, 2026. Product: **Nine Below by Potterwell**.
+For the current candidates and release checks, start with the [mobile release checklist](internal-testing.md). The September 2026 records below are historical.
 
-This guide explains the registered iOS app and TestFlight workflow. **Build 0.1.0 (1) reached external testing but has a confirmed native launch crash. The replacement is 0.1.0 (2).** Its source fix, signed IPA checks, current Apple upload/distribution status, and tester acceptance steps are recorded in the [build 2 release record](ios-testflight-build-2.md). Successful compilation does not establish a successful physical-device launch. The Apple app, signing, and upload credentials are already configured; do not create duplicates. This is not a public App Store release.
+Build 1 had a native launch crash, addressed in [build 2](ios-testflight-build-2.md). Do not create duplicate Apple records, certificates or upload credentials. Building, uploading, assigning a TestFlight group and releasing publicly are separate actions.
 
 **Audience decision — September 24:** The owner explicitly approved retaining **Public Link enabled** on the existing **Private Playtesters** group for the replacement rollout. Build **0.1.0 (2)** is now assigned to that group and Apple reports **VALID / IN_BETA_TESTING**, with beta review **APPROVED** and automatic notification enabled. This is a link-accessible TestFlight beta, not an email-only group or a public App Store release. A group's name does not enforce private access. Physical-device installation and successful launch remain unverified; see the [release record](ios-testflight-build-2.md).
 
@@ -39,7 +39,7 @@ The browser build is configured to deploy at [ninebelow.potterwell.com/play/](ht
 
 Use the same **Nine Below display name and password** to access the same account on another device. Use separate player accounts when testing a match between multiple devices. A TestFlight invitation, a Google Play tester invitation, and a Nine Below account invite code each serve different purposes.
 
-The distributed iOS build 2 and browser release support Nine Below's own display-name/password login. Google and Facebook are Android-only in those released binaries. The next mobile source release adds iOS Google/Facebook and Apple on iOS/Android, gated until provider setup and device checks are complete. See [mobile social-login setup and rollout](mobile-social-login.md). These changes are not available to testers merely because source has changed. See the existing-account section below for access on the currently distributed build.
+Use [mobile social login](mobile-social-login.md) for the current platform and provider gates. Source changes alone never update an installed binary.
 
 ## 1. Finish the Apple account prerequisites
 
@@ -60,7 +60,7 @@ Do not paste your Apple password, verification codes, signing certificates, or p
 3. Choose **App IDs**, then the **App** type, and continue.
 4. Description: `Nine Below`.
 5. Select an **Explicit** bundle ID and enter `com.potterwell.ninebelow` exactly.
-6. Enable capabilities that this build uses. Push Notifications is needed if iOS push notifications will be configured. EAS can synchronize the project's required capabilities during signing setup. Do not enable Sign in with Apple solely because this is an iOS app; this build does not implement it.
+6. Retain Push Notifications and Sign in with Apple on the existing App ID. Use a provisioning profile that includes both entitlements.
 7. Continue, inspect the identifier, then **Register**.
 8. Return to App Store Connect and refresh the New App dialog.
 
@@ -114,14 +114,13 @@ The helper starts the interactive EAS build; it does not itself upload to Apple 
 Run these commands in PowerShell from the repository's `client` folder:
 
 ```powershell
-Set-Location 'C:\Users\johnp\Documents\Codex\2026-06-04\prior-conversation-with-codex-conversation-role-3\work\golf9\client'
 npx.cmd --yes eas-cli@latest whoami
 ```
 
 If Expo asks for login, authenticate to the existing project owner/team. Then start the build interactively:
 
 ```powershell
-npx.cmd --yes eas-cli@latest build --platform ios --profile testflight
+npx.cmd --yes eas-cli@latest env:exec preview 'eas build --platform ios --profile testflight'
 ```
 
 During first-time signing setup:
@@ -231,7 +230,7 @@ Existing accounts with a Nine Below password can log in using the same display n
 
 ### Existing Google/Facebook-only players
 
-This first iOS/browser build does not offer those login buttons. A social-only player needs help adding password sign-in to the **existing** Nine Below account before using it on iOS or the browser.
+Use the player's existing linked provider if offered. If unavailable on this platform, first try linking a supported provider from a device where they can sign in. Do not create a duplicate player.
 
 The verified staff path is **Admin → Players → select the correct player → Reset Password**. After independently verifying the requester owns the account, an authorized staff member can leave the password field blank to generate a strong value and record an audit reason. This resets password credentials and revokes existing game sessions. Deliver the new password privately to the verified owner.
 
@@ -287,7 +286,7 @@ The iOS privacy manifest is an implementation declaration about native API use. 
 
 Disclose the data actually collected and its real purpose. Accounts, gameplay records, chat/support content, and associated technical records mean that **"we do not collect data" is not an appropriate blanket answer**. The copy file provides an inventory to reconcile against the release, not a preapproved legal declaration. [Apple app-privacy instructions](https://developer.apple.com/help/app-store-connect/manage-app-information/manage-app-privacy)
 
-Apple's social-login rule is why this beta consistently uses first-party credentials on iOS. Adding Google/Facebook later requires meeting guideline 4.8, normally through an equivalent privacy-preserving login such as Sign in with Apple. Account deletion and privacy access must remain usable inside the app. [Apple review guidelines](https://developer.apple.com/app-store/review/guidelines/#login-services)
+Keep Sign in with Apple and supported third-party options usable, along with in-app account deletion and privacy access. [Apple review guidelines](https://developer.apple.com/app-store/review/guidelines/#login-services)
 
 ## 11. Updates, expiry, and common blockers
 
@@ -300,7 +299,7 @@ Apple's social-login rule is why this beta consistently uses first-party credent
 - **Tester not listed under Internal Testing:** check their accepted App Store Connect invitation and role. Ordinary friends belong in a private external group instead.
 - **"This beta isn't accepting testers":** verify the invitation, group, approved build, build expiry, device compatibility, and tester limit. A disabled public link is expected for email-only groups.
 - **Game asks for an invite code:** the player is creating a new Nine Below account; provide a valid game signup code or log in to the existing account.
-- **Google/Facebook-only account fails on iOS:** use the verified staff-assisted password path above; do not create a duplicate player account.
+- **Social-only account fails on iOS:** first check provider availability and Apple Account / iCloud setup. Use the existing-account steps above if needed.
 - **Push does not arrive:** check APNs credentials, the app's notification permission, physical-device registration, and server delivery logs independently of the binary upload.
 - **App launches but cannot join:** check backend health, invite/account status, release policy, and live-operations controls; confirm both clients use the same backend and compatible protocol.
 
@@ -308,11 +307,11 @@ Apple's social-login rule is why this beta consistently uses first-party credent
 
 ## Information needed to start the selected testing wave
 
-The app record, numeric Apple ID, Team ID, signing credentials, APNs key, and EAS Submit credential are configured. Replacement build **0.1.0 (2)** has completed upload and processing, is approved for external testing, and is assigned to the existing group with its owner-approved public link retained. The remaining information/actions are:
+The app record, numeric Apple ID, Team ID, signing credentials, APNs key and EAS Submit credential were configured previously. Check the exact new build in App Store Connect before expanding access.
 
 1. Any additional owner-selected testers' email addresses and whether they are trusted staff or ordinary private testers. The first ordinary external tester is recorded in **Private Playtesters**; no additional recipients should be assumed or added to Git.
-2. Verify that the intended tester can obtain and install **0.1.0 (2)** through TestFlight. Apple approval and group assignment are confirmed; successful installation and launch are not. See the [current release record](ios-testflight-build-2.md). A tester creating a new Nine Below account also needs a separately supplied game signup code.
+2. Confirm that the approved build is assigned to the right group and installable. A new Nine Below account may also require a separate game invite code.
 3. Keep the saved feedback/review contact details current and monitored and the dedicated non-administrator review account usable. Its credentials are stored privately as described above, not in this repository.
 4. A physical-device TestFlight installation and the acceptance checks above, including cross-platform play and push notifications. Fresh authentication is needed only if Apple/EAS requests it again.
 
-The IPA checksum/location, Apple processing result, and assigned tester group are recorded in the [replacement release record](ios-testflight-build-2.md). Add the physical-device test outcome after participants successfully install and test build 2. Successful compilation and Apple processing are not proof that the binary launches and plays correctly on a physical device.
+Record the build number, checksum, processing outcome, group and physical-device result separately. An EAS success is not an Apple upload or a launch test.

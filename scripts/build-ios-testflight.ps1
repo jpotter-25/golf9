@@ -15,11 +15,12 @@ try {
     Write-Host 'If asked, allow EAS to create the distribution profile for this app.'
     & npm.cmd run verify-deps
     if ($LASTEXITCODE -ne 0) { throw 'Dependency validation failed; build stopped.' }
-    & npm.cmd run test:native-codegen
-    if ($LASTEXITCODE -ne 0) { throw 'Native codegen validation failed; build stopped.' }
+    & npm.cmd test
+    if ($LASTEXITCODE -ne 0) { throw 'Client tests failed; build stopped.' }
     & npm.cmd run typecheck
     if ($LASTEXITCODE -ne 0) { throw 'Type checking failed; build stopped.' }
-    & npx.cmd --yes eas-cli@latest build --platform ios --profile testflight
+    # Load the preview sign-in configuration before Expo first evaluates app.config.js.
+    & npx.cmd --yes eas-cli@latest env:exec preview 'eas build --platform ios --profile testflight'
     if ($LASTEXITCODE -ne 0) { throw 'EAS did not finish successfully. Keep the displayed error for diagnosis, without credentials.' }
     Write-Host 'When EAS shows Finished, save its build URL/ID. Submit that exact iOS build to TestFlight.'
     Write-Host 'No public App Store release or tester invitations were performed by this script.'
