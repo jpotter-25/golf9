@@ -153,7 +153,8 @@ export function createPostgresStore(databaseUrl = process.env.DATABASE_URL, env 
   const pool = new Pool({
     connectionString: databaseUrl,
     ssl,
-    max: Number(env.DATABASE_POOL_SIZE || 5),
+    // A hosted writer reserves one connection; migrations and reads use the rest.
+    max: Math.max(2, Number(env.DATABASE_POOL_SIZE) || 5),
     connectionTimeoutMillis: Number.isFinite(configuredConnectionTimeout) && configuredConnectionTimeout > 0
       ? configuredConnectionTimeout
       : 5_000,
@@ -177,6 +178,63 @@ export class PostgresStore {
     this.lastHealthFailureAt = null;
     this.lastHealthErrorCode = null;
     this.stateRevision = 0;
+    this.writerRequired = false;
+    this.writer = null;
+    this.writerQueue = Promise.resolve();
+    this.closing = false;
+  }
+
+  // This session owns both the lock and all mutations. Losing the lock cannot
+  // leave another connection free to commit writes on this process's behalf.
+  async acquireWriter() {
+    if (this.writerRequired || this.closing) throw new Error('Writer already requested or closed.');
+    this.writerRequired = true;
+    const client = await this.pool.connect();
+    const lost = () => {
+      if (this.writer !== client) return;
+      this.writer = null;
+      client.release(true);
+      this.recordSaveFailure(Object.assign(new Error('Database writer session closed.'), { code: 'WRITER_SESSION_LOST' }));
+    };
+    client.on('error', lost);
+    client.on('end', lost);
+    try {
+      // Stable, database-local Nine Below namespace. Session lock, not a
+      // transaction lock: it must survive the reload and every commit.
+      await client.query('SELECT pg_advisory_lock(1312967756, 1)');
+      if (this.closing) throw new Error('Writer closed during handoff.');
+      this.writer = client;
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+  }
+
+  // Queue complete transactions, not individual statements, on the pinned
+  // session. A waiter never falls back to another connection after lock loss.
+  async writeConnection() {
+    if (this.closing) throw new Error('Store is closing.');
+    if (!this.writerRequired) return this.pool.connect();
+    const previous = this.writerQueue;
+    let release;
+    this.writerQueue = new Promise(resolve => { release = resolve; });
+    await previous;
+    const client = this.writer;
+    if (!client) {
+      release();
+      throw Object.assign(new Error('No database writer.'), { code: 'WRITER_SESSION_LOST' });
+    }
+    return { query: (...args) => client.query(...args), release };
+  }
+
+  async writeQuery(sql, values) {
+    if (!this.writerRequired && !this.closing) return this.pool.query(sql, values);
+    const client = await this.writeConnection();
+    try {
+      return await client.query(sql, values);
+    } finally {
+      client.release();
+    }
   }
 
   async healthCheck({ timeoutMs = 3_000 } = {}) {
@@ -236,7 +294,7 @@ export class PostgresStore {
   recordSaveFailure(error) {
     this.lastFailedSaveAt = Date.now();
     this.lastSaveErrorCode = String(error?.code || 'DATABASE_SAVE_FAILED').slice(0, 80);
-    if (error?.code === 'STALE_STATE_WRITE' && this.onFatalSaveError && !this.fatalSaveErrorNotified) {
+    if (['STALE_STATE_WRITE', 'WRITER_SESSION_LOST'].includes(error?.code) && this.onFatalSaveError && !this.fatalSaveErrorNotified) {
       this.fatalSaveErrorNotified = true;
       try {
         this.onFatalSaveError(error);
@@ -247,6 +305,7 @@ export class PostgresStore {
   }
 
   async migrate() {
+    if (this.migrated) return;
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS golf9_meta (
         key TEXT PRIMARY KEY,
@@ -264,6 +323,12 @@ export class PostgresStore {
       `);
     }
     await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS golf9_catalog_assets (
+        url TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/png', 'image/webp', 'image/jpeg')),
+        content BYTEA NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 4194304),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE INDEX IF NOT EXISTS golf9_early_access_signups_consent_idx
         ON golf9_early_access_signups ((data->>'consentStatus'));
       CREATE INDEX IF NOT EXISTS golf9_early_access_signups_stage_idx
@@ -279,6 +344,12 @@ export class PostgresStore {
       CREATE INDEX IF NOT EXISTS golf9_early_access_deliveries_campaign_idx
         ON golf9_early_access_deliveries ((data->>'campaignId'));
     `);
+    this.migrated = true;
+  }
+
+  async readCatalogAsset(url) {
+    const { rows } = await this.pool.query('SELECT mime_type, content FROM golf9_catalog_assets WHERE url = $1', [url]);
+    return rows[0] || null;
   }
 
   async load() {
@@ -342,9 +413,9 @@ export class PostgresStore {
     return state;
   }
 
-  async save(state) {
+  async save(state, artwork = null) {
     await this.migrate();
-    const client = await this.pool.connect();
+    const client = await this.writeConnection();
     try {
       await client.query('BEGIN');
       const revisionResult = await client.query("SELECT value FROM golf9_meta WHERE key = 'stateRevision' FOR UPDATE");
@@ -355,6 +426,11 @@ export class PostgresStore {
         throw error;
       }
       const nextRevision = storedRevision + 1;
+      // Append only. Keep binary data out of collection rewrites and load().
+      if (artwork) {
+        await client.query('INSERT INTO golf9_catalog_assets (url, mime_type, content) VALUES ($1, $2, $3)',
+          [artwork.asset.url, artwork.asset.mimeType, artwork.bytes]);
+      }
       for (const key of META_KEYS) {
         await client.query(`
           INSERT INTO golf9_meta (key, value, updated_at)
@@ -433,7 +509,7 @@ export class PostgresStore {
 
   async claimEarlyAccessDelivery({ now = Date.now(), leaseMs = 5 * 60 * 1000, maxAttempts = 5 } = {}) {
     await this.migrate();
-    const client = await this.pool.connect();
+    const client = await this.writeConnection();
     try {
       await client.query('BEGIN');
       const candidate = await client.query(`
@@ -487,7 +563,7 @@ export class PostgresStore {
       ['early_access_campaigns', 'campaign_id', campaign?.campaignId, campaign],
     ].filter(([, , id, data]) => id && data);
     if (!records.length && !signup?.emailHash) return;
-    const client = await this.pool.connect();
+    const client = await this.writeConnection();
     try {
       await client.query('BEGIN');
       for (const [table, key, id, data] of records) {
@@ -536,7 +612,7 @@ export class PostgresStore {
 
   async saveEarlyAccessSignup(signup) {
     if (!signup?.emailHash) return;
-    await this.pool.query(`
+    await this.writeQuery(`
       INSERT INTO golf9_early_access_signups (email_hash, data, updated_at)
       VALUES ($1, $2::jsonb, NOW())
       ON CONFLICT (email_hash) DO UPDATE
@@ -549,7 +625,7 @@ export class PostgresStore {
   async mutateMailClaim({ userId, mailId }, mutate) {
     const operation = this.lastSave.then(async () => {
       await this.migrate();
-      const client = await this.pool.connect();
+      const client = await this.writeConnection();
       try {
         await client.query('BEGIN');
         const revisionResult = await client.query("SELECT value FROM golf9_meta WHERE key = 'stateRevision' FOR UPDATE");
@@ -599,16 +675,16 @@ export class PostgresStore {
   async deleteEarlyAccessSignups(signupIds = []) {
     const ids = [...new Set(signupIds.map(String).filter(Boolean))];
     if (!ids.length) return;
-    await this.pool.query("DELETE FROM golf9_early_access_signups WHERE data->>'signupId' = ANY($1::text[])", [ids]);
+    await this.writeQuery("DELETE FROM golf9_early_access_signups WHERE data->>'signupId' = ANY($1::text[])", [ids]);
   }
 
   // Authentication handoffs must be committed before returning success or
   // exchanging a one-use provider code. Unlike background flush(), errors propagate.
-  saveCritical(stateFactory) {
+  saveCritical(stateFactory, artwork = null) {
     if (this.pendingSave) clearTimeout(this.pendingSave);
     this.pendingSave = null;
     this.pendingStateFactory = null;
-    const operation = this.lastSave.then(() => this.save(stateFactory()));
+    const operation = this.lastSave.then(() => this.save(stateFactory(), artwork));
     this.lastSave = operation.then(() => this.recordSaveSuccess()).catch(error => {
       this.recordSaveFailure(error);
     });
@@ -653,6 +729,12 @@ export class PostgresStore {
 
   async close() {
     await this.flush();
+    this.closing = true;
+    await this.writerQueue;
+    const client = this.writer;
+    this.writer = null;
+    // Discard rather than pool a session holding an advisory lock.
+    if (client) client.release(true);
     await this.pool.end();
   }
 }

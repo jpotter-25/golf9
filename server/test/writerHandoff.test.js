@@ -22,7 +22,12 @@ function fixture({ loadStore = async () => {}, saveRequired = false } = {}) {
     writerHandoffTimer: null, writerHandoffInProgress: false,
     persistenceShuttingDown: false, fatalPersistenceExitScheduled: false,
     storeMigrationPending: false,
-    postgresStore: { runtimeStatus: () => ({}) },
+    postgresStore: {
+      runtimeStatus: () => ({}),
+      acquireWriter: async () => {},
+      saveCritical: async () => { saves++; },
+    },
+    storeSnapshot: () => ({}),
     loadStore: async () => { loads++; await loadStore(); },
     prepareLoadedPersistenceState: () => saveRequired,
     saveStore: () => { saves++; }, safeHealthErrorCode: code => code,
@@ -76,6 +81,7 @@ test('repeated health and app traffic cannot overlap an in-flight reload', async
   const f = fixture({ loadStore: () => new Promise(resolve => { finish = resolve; }), saveRequired: true });
   f.request();
   const pending = f.timers[0].fn();
+  await new Promise(resolve => setImmediate(resolve));
   for (let i = 0; i < 10; i++) f.request('GET', '/health');
   assert.equal(f.timers.filter(t => t.ms === 5000).length, 1);
   finish(); await pending;
@@ -90,6 +96,7 @@ for (const flag of ['persistenceShuttingDown', 'fatalPersistenceExitScheduled'])
     const f = fixture({ loadStore: () => new Promise(resolve => { finish = resolve; }), saveRequired: true });
     f.request();
     const pending = f.timers[0].fn();
+    await new Promise(resolve => setImmediate(resolve));
     f.context[flag] = true;
     finish(); await pending;
     f.request();
@@ -113,6 +120,7 @@ test('a hung reload times out and its late result cannot open the write gate', a
   let finish;
   const f = fixture({ loadStore: () => new Promise(resolve => { finish = resolve; }), saveRequired: true });
   f.request(); const pending = f.timers[0].fn();
+  await new Promise(resolve => setImmediate(resolve));
   f.timers.find(t => t.ms === 30000).fn(); await pending;
   finish(); await Promise.resolve();
   assert.equal(f.context.storeLoadError.code, 'WRITER_HANDOFF_TIMEOUT');
@@ -125,4 +133,38 @@ test('non-Railway storage and already-ready writers never reload from traffic', 
     const f = fixture(); Object.assign(f.context, overrides); f.request();
     assert.equal(f.timers.length, 0);
   }
+});
+
+test('early traffic cannot admit writers before ownership, reload and migration commit', async () => {
+  const f = fixture({ saveRequired: true });
+  const lock = Promise.withResolvers();
+  const commit = Promise.withResolvers();
+  f.context.postgresStore.acquireWriter = () => lock.promise;
+  f.context.postgresStore.saveCritical = () => commit.promise;
+  f.request();
+  const pending = f.timers[0].fn();
+  assert.equal(f.loads(), 0);
+  assert.equal(f.request('POST', '/cosmetics/purchase').statusCode, 503);
+  lock.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.loads(), 1);
+  assert.equal(f.context.storeReady, false);
+  commit.resolve();
+  await pending;
+  assert.equal(f.context.storeReady, true);
+});
+
+test('timed out lock acquisition cannot reload stale state or open the gate later', async () => {
+  const f = fixture();
+  const lock = Promise.withResolvers();
+  f.context.postgresStore.acquireWriter = () => lock.promise;
+  f.request();
+  const pending = f.timers[0].fn();
+  f.timers.find(timer => timer.ms === 30000).fn();
+  await pending;
+  lock.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.loads(), 0);
+  assert.equal(f.context.storeReady, false);
+  assert.equal(f.request('POST', '/auth/login').statusCode, 503);
 });

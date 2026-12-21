@@ -77,6 +77,7 @@ import {
   saveDraftCatalogItem,
   seedCatalogStore,
   uploadCatalogAsset,
+  persistCatalogAsset,
 } from './catalog.js';
 import {
   BASE_MMR,
@@ -475,7 +476,11 @@ app.use((req, res, next) => {
   if (req.method === 'POST' && req.path === '/auth/apple/callback') return next();
   return apiCors(req, res, next);
 });
-app.use(express.json());
+// Only the authenticated upload route needs room for a 4 MiB base64 image.
+const assetRoute = '/admin/api/catalog/cosmetics/:id/asset';
+const readJson = express.json();
+app.use((req, res, next) => req.method === 'POST' && /^\/admin\/api\/catalog\/cosmetics\/[^/]+\/asset\/?$/i.test(req.path)
+  ? next() : readJson(req, res, next));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -489,7 +494,7 @@ app.use((req, res, next) => {
   // process. Routed traffic must also be able to finish the delayed handoff.
   scheduleRailwayWriterHandoff();
   const staleWriter = postgresStore?.runtimeStatus().lastSaveErrorCode === 'STALE_STATE_WRITE';
-  if (staleWriter && !req.path.startsWith('/health')) {
+  if ((staleWriter || persistenceShuttingDown || fatalPersistenceExitScheduled) && !req.path.startsWith('/health')) {
     return res.status(503).json({ error: 'This server instance has been fenced from persistent writes. Retry shortly.' });
   }
   const readOnlyRequest = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
@@ -719,13 +724,13 @@ let lastEarlyAccessDeliveryAt = 0;
 let lastEarlyAccessRetentionAt = 0;
 
 function handleFatalPersistenceSaveError(error) {
-  if (fatalPersistenceExitScheduled || error?.code !== 'STALE_STATE_WRITE') return;
+  if (fatalPersistenceExitScheduled || !['STALE_STATE_WRITE', 'WRITER_SESSION_LOST'].includes(error?.code)) return;
   fatalPersistenceExitScheduled = true;
   storeReady = false;
   persistenceWriterReady = false;
   storeLoadError = error;
   console.error('Fatal persistence writer fence detected; exiting so the platform can replace this instance.', {
-    code: 'STALE_STATE_WRITE',
+    code: error.code,
   });
   clearInterval(maintenanceTimer);
   if (writerHandoffTimer) {
@@ -4834,6 +4839,19 @@ app.use('/admin', (req, res, next) => {
 });
 app.use('/admin', express.static(ADMIN_PUBLIC_DIR));
 app.get('/admin', (_req, res) => res.sendFile(path.join(ADMIN_PUBLIC_DIR, 'index.html')));
+app.get('/assets/cosmetics/:item/:file', async (req, res, next) => {
+  if (!postgresStore) return next();
+  const { item, file } = req.params;
+  if (!/^[a-z0-9-]{1,80}$/.test(item) || !/^asset-[a-f0-9-]{36}\.(png|jpg|webp)$/.test(file)) return res.sendStatus(404);
+  try {
+    const row = await postgresStore.readCatalogAsset('/assets/cosmetics/' + item + '/' + file);
+    if (!row) return next(); // Legacy files still present on this installation.
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    return res.type(row.mime_type).send(row.content);
+  } catch {
+    return res.sendStatus(503);
+  }
+});
 app.use('/assets/cosmetics', express.static(ASSET_UPLOAD_DIR, {
   fallthrough: false,
   setHeaders: res => {
@@ -6125,6 +6143,13 @@ app.get('/admin/api/audit', requireAdmin(adminStore, 'audit:read'), (req, res) =
   });
   return res.json({ audit });
 });
+let catalogUploadPending = false;
+app.use('/admin/api/catalog', (req, res, next) => {
+  if (catalogUploadPending && !['GET', 'HEAD'].includes(req.method)) {
+    return res.status(409).json({ error: 'An artwork upload is saving. Please retry.' });
+  }
+  return next();
+});
 app.get('/admin/api/catalog/cosmetics', requireAdmin(adminStore, 'catalog:read'), (req, res) => {
   const user = req.query.userId ? findUserByIdentifier(req.query.userId) : [...users.values()][0];
   return res.json({
@@ -6159,14 +6184,24 @@ app.patch('/admin/api/catalog/cosmetics/:id', requireAdmin(adminStore, 'catalog:
   return res.json({ item: result.item, draft: draftCatalog(catalogStore) });
 });
 
-app.post('/admin/api/catalog/cosmetics/:id/asset', requireAdmin(adminStore, 'catalog:write'), (req, res) => {
+app.post(assetRoute, requireAdmin(adminStore, 'catalog:write'), express.json({ limit: '6mb' }), async (req, res) => {
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Reason is required.' });
-  const result = uploadCatalogAsset(catalogStore, ASSET_UPLOAD_DIR, '/assets/cosmetics', req.params.id, req.body || {});
-  if (result.error) return res.status(400).json({ error: result.error });
-  writeAudit(adminStore, req, req.admin.admin, 'admin.catalog.cosmetic.asset.upload', { cosmeticId: req.params.id }, { reason, asset: result.asset });
-  saveStore();
-  return res.json({ item: result.item, asset: result.asset });
+  if (catalogUploadPending || !persistenceWriterReady) return res.status(409).json({ error: 'Catalog busy. Please retry.' });
+  catalogUploadPending = true;
+  try {
+    const result = postgresStore
+      ? await persistCatalogAsset(catalogStore, postgresStore, storeSnapshot, req.params.id, req.body)
+      : uploadCatalogAsset(catalogStore, ASSET_UPLOAD_DIR, '/assets/cosmetics', req.params.id, req.body);
+    if (result.error) return res.status(400).json({ error: result.error });
+    writeAudit(adminStore, req, req.admin.admin, 'admin.catalog.cosmetic.asset.upload', { cosmeticId: req.params.id }, { reason, asset: result.asset });
+    saveStore();
+    return res.json({ item: result.item, asset: result.asset });
+  } catch {
+    return res.status(503).json({ error: 'Artwork could not be saved. Please retry.' });
+  } finally {
+    catalogUploadPending = false;
+  }
 });
 
 app.post('/admin/api/catalog/cosmetics/:id/duplicate', requireAdmin(adminStore, 'catalog:write'), (req, res) => {
@@ -7951,10 +7986,17 @@ app.post('/challenges/claim', requireAuth, (req, res) => {
   return res.json({ ...result, user: safeUser(req.auth.user) });
 });
 
-app.post('/cosmetics/purchase', requireAuth, requireFeature('shop'), (req, res) => {
+app.post('/cosmetics/purchase', requireAuth, requireFeature('shop'), async (req, res) => {
   const result = purchaseCosmetic(req.auth.user, String(req.body?.cosmeticId || ''), rankedSeason, currentCatalog(), rankedConfig());
   if (result.error) return res.status(400).json({ error: result.error });
-  saveStore();
+  try {
+    if (postgresStore) await postgresStore.saveCritical(storeSnapshot);
+    else saveStore();
+  } catch {
+    // A dropped connection may have committed. Do not refund or repeat a
+    // debit speculatively; ownership is idempotent when the player retries.
+    return res.status(503).json({ error: 'Purchase not confirmed. Check your inventory before retrying.' });
+  }
   return res.json({ ...result, user: safeUser(req.auth.user), cosmetics: cosmeticsFor(req.auth.user) });
 });
 
@@ -8349,6 +8391,7 @@ io.on('connection', (socket) => {
   const connectedReleasePolicy = releasePolicyForClient(socket.releaseClient);
   socket.emit('release-policy:update', connectedReleasePolicy);
   socket.use((packet, next) => {
+    if (!persistenceWriterReady) return next(new Error('Persistent storage is completing a deployment handoff.'));
     const freshAuth = authenticateToken(socket.handshake.auth?.token);
     if (!freshAuth || freshAuth.user.userId !== connectedUserId) return next(new Error('Authentication required.'));
     const rawDeviceId = socket.handshake.auth?.deviceId || socket.handshake.headers?.['x-golf9-device-id'] || '';
@@ -8850,7 +8893,7 @@ function prepareLoadedPersistenceState() {
 function scheduleRailwayWriterHandoff() {
   if (!RAILWAY_WRITER_HANDOFF_REQUIRED || persistenceWriterReady || writerHandoffTimer
     || writerHandoffInProgress || persistenceShuttingDown || fatalPersistenceExitScheduled) return;
-  console.log(`Railway persistence writer handoff requested; reloading authoritative state in ${WRITER_HANDOFF_DELAY_MS} ms.`);
+  console.log(`Railway persistence writer handoff requested; waiting for exclusive ownership after ${WRITER_HANDOFF_DELAY_MS} ms.`);
   writerHandoffTimer = setTimeout(async () => {
     writerHandoffTimer = null;
     writerHandoffInProgress = true;
@@ -8858,7 +8901,11 @@ function scheduleRailwayWriterHandoff() {
     try {
       storeMigrationPending = false;
       await Promise.race([
-        loadStore(),
+        (async () => {
+          await postgresStore.acquireWriter();
+          if (persistenceShuttingDown || fatalPersistenceExitScheduled) return;
+          await loadStore();
+        })(),
         new Promise((_, reject) => {
           deadline = setTimeout(() => reject(Object.assign(new Error('Writer handoff timed out.'), {
             code: 'WRITER_HANDOFF_TIMEOUT',
@@ -8869,10 +8916,11 @@ function scheduleRailwayWriterHandoff() {
       // the write gate. Compare-and-swap fencing remains authoritative.
       if (persistenceShuttingDown || fatalPersistenceExitScheduled) return;
       const saveRequired = prepareLoadedPersistenceState();
+      if (saveRequired) await postgresStore.saveCritical(storeSnapshot);
+      if (persistenceShuttingDown || fatalPersistenceExitScheduled) return;
       persistenceWriterReady = true;
       storeReady = true;
       storeLoadError = null;
-      if (saveRequired) saveStore();
       console.log('Railway persistence writer handoff completed.');
     } catch (error) {
       if (persistenceShuttingDown || fatalPersistenceExitScheduled) return;
@@ -8935,15 +8983,24 @@ async function startServer() {
 }
 
 async function shutdown() {
+  if (persistenceShuttingDown) return;
   persistenceShuttingDown = true;
+  const flushWriter = storeReady && persistenceWriterReady;
+  persistenceWriterReady = false;
+  storeReady = false;
   clearInterval(maintenanceTimer);
   if (writerHandoffTimer) {
     clearTimeout(writerHandoffTimer);
     writerHandoffTimer = null;
   }
   try {
-    if (storeReady) saveStore();
-    if (postgresStore) await postgresStore.close();
+    if (postgresStore) {
+      try {
+        if (flushWriter) await postgresStore.saveCritical(storeSnapshot);
+      } finally {
+        await postgresStore.close();
+      }
+    } else if (flushWriter) saveStore();
   } finally {
     let remaining = listeningServers.length;
     const finish = () => {

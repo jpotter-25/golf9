@@ -379,8 +379,7 @@ function imageSizeFor(bytes, mimeType) {
   return null;
 }
 
-export function uploadCatalogAsset(store, uploadRoot, publicBaseUrl, cosmeticId, payload = {}) {
-  normalizeCatalogStore(store);
+export function prepareCatalogAsset(store, publicBaseUrl, cosmeticId, payload = {}) {
   const item = store.draft.find(entry => entry.id === cosmeticId);
   if (!item) return { error: 'Catalog item not found.' };
   const spec = CATALOG_ASSET_SPECS[item.type];
@@ -406,13 +405,8 @@ export function uploadCatalogAsset(store, uploadRoot, publicBaseUrl, cosmeticId,
     return { error: `${spec.label} assets must be exactly ${spec.width}x${spec.height}px. This image is ${size.width}x${size.height}px.` };
   }
   const safeId = cleanId(cosmeticId);
-  const dir = path.join(uploadRoot, safeId);
-  fs.mkdirSync(dir, { recursive: true });
-  const previousAssetUrl = String(item.asset?.url || '');
   const fileName = `asset-${crypto.randomUUID()}.${ext}`;
-  const absolutePath = path.join(dir, fileName);
-  fs.writeFileSync(absolutePath, bytes);
-  item.asset = {
+  const asset = {
     url: `${publicBaseUrl}/${safeId}/${fileName}`,
     mimeType,
     originalName: cleanText(payload.originalName || fileName, 120),
@@ -421,18 +415,33 @@ export function uploadCatalogAsset(store, uploadRoot, publicBaseUrl, cosmeticId,
     byteSize: bytes.length,
     uploadedAt: now(),
   };
-  if (previousAssetUrl && previousAssetUrl !== item.asset.url) {
-    const referencedByPublishedCatalog = [
-      ...(Array.isArray(store.live) ? store.live : []),
-      ...(Array.isArray(store.history) ? store.history.flatMap(snapshot => snapshot?.items || snapshot?.catalog || []) : []),
-    ].some(entry => entry?.asset?.url === previousAssetUrl);
-    if (!referencedByPublishedCatalog) {
-      const previousName = path.basename(previousAssetUrl);
-      const previousPath = path.resolve(dir, previousName);
-      const resolvedDir = `${path.resolve(dir)}${path.sep}`;
-      if (previousPath.startsWith(resolvedDir) && fs.existsSync(previousPath)) fs.unlinkSync(previousPath);
-    }
-  }
-  item.updatedAt = now();
-  return { item, asset: item.asset };
+  return { item: { ...item, asset, updatedAt: now() }, asset, bytes, safeId, fileName };
+}
+
+// Old URLs can belong to other drafts, published versions or retained backups.
+// Never reclaim originals in the request path, even when replacing a draft.
+export function uploadCatalogAsset(store, uploadRoot, publicBaseUrl, cosmeticId, payload = {}) {
+  normalizeCatalogStore(store);
+  const result = prepareCatalogAsset(store, publicBaseUrl, cosmeticId, payload);
+  if (result.error) return result;
+  const { item, asset, bytes, safeId, fileName } = result;
+  const dir = path.join(uploadRoot, safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, fileName), bytes, { flag: 'wx' });
+  store.draft = store.draft.map(entry => entry.id === cosmeticId ? item : entry);
+  return { item, asset };
+}
+
+export async function persistCatalogAsset(store, postgresStore, snapshot, cosmeticId, payload) {
+  const result = prepareCatalogAsset(store, '/assets/cosmetics', cosmeticId, payload);
+  if (result.error) return result;
+  const { item, asset, bytes } = result;
+  const withItem = draft => draft.map(entry => entry.id === cosmeticId ? item : entry);
+  // Save an isolated draft, then expose it in memory only after COMMIT.
+  await postgresStore.saveCritical(() => {
+    const state = snapshot();
+    return { ...state, catalog: { ...state.catalog, draft: withItem(state.catalog.draft) } };
+  }, { asset, bytes });
+  store.draft = withItem(store.draft);
+  return { item, asset };
 }

@@ -10,6 +10,7 @@ import {
   duplicateDraftCatalogItem,
   liveCatalog,
   normalizeCatalogStore,
+  persistCatalogAsset,
   publishCatalog,
   rollbackCatalog,
   saveDraftCatalogItem,
@@ -179,4 +180,48 @@ test('catalog asset uploads validate dimensions and metadata before saving', () 
     data: fakePngBase64(512, 512),
   });
   assert.match(rejected.error, /exactly 512x768px/);
+});
+
+test('a replacement preserves other drafts and previous versions, even after rollback', t => {
+  const store = normalizeCatalogStore({});
+  seedCatalogStore(store);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-retention-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = 'classic-card-back';
+  const put = () => uploadCatalogAsset(store, root, '/assets/cosmetics', id, {
+    mimeType: 'image/png', data: fakePngBase64(512, 768),
+  }).asset;
+  const present = asset => fs.existsSync(path.join(root, id, path.basename(asset.url)));
+  const original = put();
+  const copy = duplicateDraftCatalogItem(store, id).item;
+  const a = put();
+  assert.equal(copy.asset.url, original.url);
+  assert.ok(present(original));
+  publishCatalog(store);
+  const b = put();
+  const previous = publishCatalog(store).version;
+  rollbackCatalog(store, previous.versionId);
+  const c = put();
+  rollbackCatalog(store, previous.versionId);
+  assert.equal(store.draft.find(item => item.id === id).asset.url, a.url);
+  assert.ok([original, a, b, c].every(present));
+});
+
+test('an upload does not expose draft metadata until the exact bytes commit', async () => {
+  const catalog = normalizeCatalogStore({});
+  seedCatalogStore(catalog);
+  const id = 'classic-card-back';
+  const payload = { mimeType: 'image/png', data: fakePngBase64(512, 768) };
+  const read = () => catalog.draft.find(item => item.id === id).asset;
+  const snapshot = () => ({ catalog });
+  const store = { async saveCritical(factory, artwork) {
+    assert.equal(read(), null);
+    assert.equal(factory().catalog.draft.find(item => item.id === id).asset.url, artwork.asset.url);
+    assert.equal(artwork.bytes.toString('base64'), payload.data);
+  } };
+  const first = await persistCatalogAsset(catalog, store, snapshot, id, payload);
+  assert.equal(read().url, first.asset.url);
+  store.saveCritical = async () => { throw new Error('rollback'); };
+  await assert.rejects(persistCatalogAsset(catalog, store, snapshot, id, payload), /rollback/);
+  assert.equal(read().url, first.asset.url);
 });

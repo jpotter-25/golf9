@@ -1,6 +1,44 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createDatabaseSslConfig, PostgresStore } from '../postgresStore.js';
+
+test('writer holds the same session through full transactions and discards it only after draining', async () => {
+  const log = [];
+  const client = Object.assign(new EventEmitter(), {
+    query: async sql => { log.push(sql); },
+    release: destroy => log.push({ destroy }),
+  });
+  const store = new PostgresStore({ connect: async () => client, end: async () => log.push('end') });
+  await store.acquireWriter();
+  const first = await store.writeConnection();
+  await first.query('BEGIN');
+  const second = store.writeQuery('other');
+  await first.query('COMMIT');
+  first.release();
+  await Promise.all([second, store.close()]);
+  assert.match(log[0], /pg_advisory_lock/);
+  assert.deepEqual(log.slice(1), ['BEGIN', 'COMMIT', 'other', { destroy: true }, 'end']);
+  await assert.rejects(store.writeConnection(), /closing/);
+});
+
+test('loss of the locked session fences the queue and never replaces the connection', async () => {
+  const errors = [];
+  let connects = 0;
+  const client = Object.assign(new EventEmitter(), { query: async () => {}, release() {} });
+  const store = new PostgresStore({ connect: async () => { connects++; return client; } },
+    { onFatalSaveError: error => errors.push(error.code) });
+  await store.acquireWriter();
+  const first = await store.writeConnection();
+  const next = store.writeQuery('not allowed');
+  client.emit('error', new Error('disconnected'));
+  client.emit('end');
+  first.release();
+  await assert.rejects(next, { code: 'WRITER_SESSION_LOST' });
+  await assert.rejects(store.writeConnection(), { code: 'WRITER_SESSION_LOST' });
+  assert.deepEqual(errors, ['WRITER_SESSION_LOST']);
+  assert.equal(connects, 1);
+});
 
 test('critical auth saves cancel debounce, serialize current snapshots, and propagate write failure', async () => {
   const store = new PostgresStore({});
