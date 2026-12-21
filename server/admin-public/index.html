@@ -137,6 +137,7 @@
                 <h2 id="healthOverall">Checking Nine Below...</h2>
                 <p id="healthMessage" class="muted" aria-live="polite">Running live service checks.</p>
               </div>
+              <button id="healthSignIn" class="hidden">Sign in again</button>
               <button id="refreshHealth">Refresh now</button>
             </div>
             <div id="healthSummary" class="health-summary" aria-label="Health status summary"></div>
@@ -273,6 +274,7 @@
               </div>
               <button id="loadTickets">Refresh Tickets</button>
             </div>
+            <p id="supportAlertStatus" class="muted"></p>
             <div id="tickets" class="list"></div>
           </div>
         </section>
@@ -998,6 +1000,22 @@
               <button id="loadAdmins">Refresh Admins</button>
             </div>
             <div id="adminRecoveryBanner" class="statline"></div>
+            <details id="ownRecovery" class="advanced-editor hidden">
+              <summary>Replace my recovery codes</summary>
+              <form id="replaceRecoveryForm" method="post" autocomplete="off">
+                <p>This keeps your authenticator paired. Wait for a new code after signing in.</p>
+                <label>New six-digit authenticator code
+                  <input name="code" inputmode="numeric" pattern="[0-9]{6}" required maxlength="6" autocomplete="off" />
+                </label>
+                <label><input type="checkbox" name="confirmed" required /> Invalidate all my previous recovery codes.</label>
+                <button type="submit">Replace my codes</button>
+              </form>
+              <p id="replacementStatus" role="status"></p>
+              <div id="replacementResult" class="hidden">
+                <div id="replacementCodes" class="recovery-code-list"></div>
+                <button type="button" id="forgetReplacement">I saved them — hide codes</button>
+              </div>
+            </details>
             <form id="adminCreateForm" class="admin-create-grid">
               <label>Admin name <input name="displayName" placeholder="support lead" required /></label>
               <label>Email <input name="email" type="email" placeholder="admin@example.com" required /></label>

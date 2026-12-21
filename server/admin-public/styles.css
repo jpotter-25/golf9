@@ -145,6 +145,10 @@ code {
   letter-spacing: 0.08em;
 }
 
+#replaceRecoveryForm input[type="checkbox"] { width: auto; }
+#replaceRecoveryForm label { display: block; margin: 1rem 0; }
+#replaceRecoveryForm input[name="code"] { max-width: 12rem; }
+
 .recovery-code-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

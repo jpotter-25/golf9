@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import test from 'node:test';
 import { generateTotp } from '../adminMfa.js';
+import { normalizeAdminStore, replaceOwnRecoveryCodes, requireAdmin, verifyAdminMfa } from '../admin.js';
 import crypto from 'node:crypto';
 import { encryptEarlyAccessContact } from '../earlyAccess.js';
 
@@ -324,6 +325,12 @@ test('public support returns a private tracking link and queues both email copie
       body: JSON.stringify({ accessToken: payload.accessToken }),
     }));
     assert.equal(tracked.ticket.subject, 'Support form verification');
+    const reply = await json(await fetch(`${baseUrl}/support/public/${payload.reference}/replies`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: payload.accessToken, message: 'Secret reply body.' }),
+    }));
+    assert.equal(reply.emailDelivery, 'queued');
 
     await new Promise(resolve => setTimeout(resolve, 50));
     const admin = await adminLogin(baseUrl);
@@ -334,12 +341,17 @@ test('public support returns a private tracking link and queues both email copie
       message.type === 'support-opened-requester'
       && message.to === 'support-test@example.com'
     )));
-    assert.ok(outbox.messages.some(message => (
-      message.type === 'support-opened-staff'
-      && message.to === 'app-developer@potterwell.com'
-      && message.replyTo === 'support-test@example.com'
-    )));
+    const alerts = outbox.messages.filter(message => message.to === 'support@potterwell.com');
+    assert.deepEqual(alerts.map(message => message.type).sort(), ['support-opened-staff', 'support-requester-reply']);
+    for (const alert of alerts) {
+      assert.ok(alert.text.includes(payload.reference));
+      assert.equal(alert.replyTo, undefined);
+      assert.doesNotMatch(JSON.stringify(alert), /Support Tester|support-test@|form verification|verifies private|Secret reply|#token=/i);
+      assert.ok(!JSON.stringify(alert).includes(payload.accessToken));
+    }
+    assert.ok(!outbox.messages.some(message => message.to === 'app-developer@potterwell.com'));
   }, {
+    SUPPORT_INBOX_EMAIL: 'support@potterwell.com',
     SEED_ADMIN_ACCOUNT: '1',
     ADMIN_EMAIL_TEST_MODE: '1',
   });
@@ -628,6 +640,12 @@ test('Potterwell contact requests use parent branding and the shared support inb
     assert.equal(tracked.ticket.source, 'potterwell');
     assert.equal(tracked.ticket.category, 'partnership');
     assert.equal(tracked.ticket.subject, 'Partnership inquiry');
+    const reserved = await json(await fetch(baseUrl + '/support/public', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Example', email: 'APP-DEVELOPER@potterwell.com',
+        category: 'general', subject: 'Reserved destination', message: 'Do not mail a recovery inbox.' }),
+    }));
+    assert.equal(reserved.emailDelivery, payload.emailDelivery);
 
     await new Promise(resolve => setTimeout(resolve, 50));
     const admin = await adminLogin(baseUrl);
@@ -638,12 +656,13 @@ test('Potterwell contact requests use parent branding and the shared support inb
       message.type === 'support-opened-requester'
       && message.to === 'potterwell-contact@example.com'
     )));
-    assert.ok(outbox.messages.some(message => (
-      message.type === 'support-opened-staff'
-      && message.to === 'app-developer@potterwell.com'
-      && message.replyTo === 'potterwell-contact@example.com'
-    )));
+    assert.ok(!outbox.messages.some(message => message.type === 'support-opened-staff'));
+    assert.ok(!outbox.messages.some(message => message.to === 'app-developer@potterwell.com'));
+    const inbox = await json(await fetch(`${baseUrl}/admin/api/support/tickets`, { headers: adminHeaders(admin) }));
+    assert.equal(inbox.staffAlertsEnabled, false);
+    assert.ok(inbox.tickets.some(ticket => ticket.publicReference === payload.reference));
   }, {
+    SUPPORT_INBOX_EMAIL: 'app-developer@potterwell.com',
     SEED_ADMIN_ACCOUNT: '1',
     ADMIN_EMAIL_TEST_MODE: '1',
   });
@@ -1370,6 +1389,88 @@ test('admin console supports MFA login, audited player ops, support tickets, and
   }, { SEED_ADMIN_ACCOUNT: '1' });
 });
 
+test('owner can replace only their own codes with fresh TOTP, not a recovery code or expired session', async () => {
+  await withServer(async (baseUrl, dataDir) => {
+    const owner = await adminLogin(baseUrl);
+    const headers = adminHeaders(owner);
+    const getState = async () => JSON.parse(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8'));
+    const initial = await getState();
+    const oldCode = owner.enrollment.recoveryCodes[0];
+    const secret = adminTotpSecrets.get(adminTotpKey(baseUrl, 'admin'));
+    const replace = body => fetch(baseUrl + '/admin/api/auth/mfa/recovery-codes/replace', {
+      method: 'POST', headers, body: JSON.stringify(body),
+    });
+    const manager = await json(await fetch(baseUrl + '/admin/api/admins', { headers }));
+    assert.equal(manager.canReplaceOwnRecoveryCodes, true);
+    assert.equal((await replace({ code: oldCode, confirmed: true })).status, 400);
+    const code = generateTotp(secret, { time: Date.now() + 30_000 });
+    assert.equal((await replace({ code })).status, 400);
+    assert.equal((await replace({ code, confirmed: true, adminId: 'other' })).status, 400);
+    const attempts = await Promise.all([replace({ code, confirmed: true }), replace({ code, confirmed: true })]);
+    assert.equal(attempts.filter(r => r.status === 200).length, 1);
+    assert.ok(attempts.some(r => [403, 409].includes(r.status)));
+    const success = attempts.find(r => r.ok);
+    assert.match(success.headers.get('cache-control'), /no-store/);
+    const { recoveryCodes } = await json(success);
+    assert.equal(new Set(recoveryCodes).size, 10);
+    const saved = await getState();
+    assert.equal(saved.admins[0].mfaSecretEncrypted, initial.admins[0].mfaSecretEncrypted);
+    assert.equal(saved.admins[0].mfaRecoveryCodeHashes.length, 10);
+    assert.ok(saved.adminAudit.some(entry => entry.action === 'admin.mfa.recovery_codes.replaced'));
+    assert.ok(!recoveryCodes.some(value => JSON.stringify(saved).includes(value)));
+    assert.equal((await fetch(baseUrl + '/admin/api/auth/me', { headers })).status, 200);
+    const verify = value => fetch(baseUrl + '/admin/api/auth/mfa/verify', {
+      method: 'POST', headers, body: JSON.stringify({ code: value }),
+    });
+    assert.equal((await verify(oldCode)).status, 403);
+    assert.equal((await verify(recoveryCodes[0])).status, 200);
+    assert.equal((await verify(recoveryCodes[0])).status, 403);
+    await withSeededServer(await getState(), async (restarted, dir) => {
+      const useCode = value => fetch(restarted + '/admin/api/auth/mfa/verify', {
+        method: 'POST', headers, body: JSON.stringify({ code: value }),
+      });
+      assert.equal((await useCode(oldCode)).status, 403);
+      assert.equal((await useCode(recoveryCodes[0])).status, 403);
+      assert.equal((await useCode(recoveryCodes[1])).status, 200);
+      const reloaded = JSON.parse(await readFile(path.join(dir, 'auth-store.json'), 'utf8'));
+      assert.equal(reloaded.admins[0].mfaRecoveryCodeHashes.length, 8);
+    });
+
+    const store = normalizeAdminStore(initial);
+    const req = { headers: {}, admin: { admin: store.admins[0], session: store.adminSessions[0] },
+      body: { confirmed: true, code: generateTotp(secret, { time: Date.now() + 30_000 }) } };
+    req.admin.session.mfaVerifiedAt = Date.now() - 301_000;
+    req.headers.cookie = owner.cookie;
+    let status;
+    const denied = requireAdmin(store)(req, {
+      status(value) { status = value; return this; }, json: value => value,
+    }, () => assert.fail('expired session accepted'));
+    assert.equal(status, 403);
+    assert.equal(denied.code, 'ADMIN_MFA_REQUIRED');
+    req.admin = { admin: store.admins[0], session: store.adminSessions[0] };
+    const previous = [...req.admin.admin.mfaRecoveryCodeHashes];
+    assert.equal((await replaceOwnRecoveryCodes(store, req, assert.fail)).status, 403);
+    req.admin.session.mfaVerifiedAt = Date.now();
+    const failed = await replaceOwnRecoveryCodes(store, req, async () => {
+      normalizeAdminStore(store);
+      throw new Error('test storage failure');
+    });
+    assert.equal(failed.status, 503);
+    assert.equal(failed.recoveryCodes, undefined);
+    assert.deepEqual(store.admins[0].mfaRecoveryCodeHashes, previous);
+
+    store.adminSessions[0].mfaVerifiedAt = null;
+    store.adminSessions[0].challengeExpiresAt = Date.now() + 60_000;
+    const token = decodeURIComponent(owner.cookie.split('=')[1]);
+    const unspent = await verifyAdminMfa(store, req, token, oldCode, async () => {
+      throw new Error('test storage failure');
+    });
+    assert.equal(unspent.status, 503);
+    assert.equal(store.adminSessions[0].mfaVerifiedAt, null);
+    assert.deepEqual(store.admins[0].mfaRecoveryCodeHashes, previous);
+  }, { SEED_ADMIN_ACCOUNT: '1' });
+});
+
 test('admin authenticator recovery codes are single use', async () => {
   await withServer(async (baseUrl) => {
     const enrolled = await adminLogin(baseUrl);
@@ -1474,6 +1575,10 @@ test('owner admins can manage admin accounts and email recovery unlocks password
 
     const forbidden = await fetch(`${baseUrl}/admin/api/admins`, { headers: { Cookie: supportCookie } });
     assert.equal(forbidden.status, 403);
+    const denied = await fetch(baseUrl + '/admin/api/auth/mfa/recovery-codes/replace', {
+      method: 'POST', headers: adminHeaders(support), body: JSON.stringify({ code: '123456', confirmed: true }),
+    });
+    assert.equal(denied.status, 403);
 
     const reset = await json(await fetch(`${baseUrl}/admin/api/admins/${created.admin.adminId}/password-reset`, {
       method: 'POST',

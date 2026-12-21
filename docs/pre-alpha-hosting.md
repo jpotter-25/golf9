@@ -56,7 +56,8 @@ ADMIN_BOOTSTRAP_MFA_CODE=<private six digit code>
 ADMIN_SMTP_USER=donotreply@potterwell.com
 ADMIN_SMTP_PASS=<unique no-reply mailbox password>
 ADMIN_SMTP_FROM=donotreply@potterwell.com
-SUPPORT_INBOX_EMAIL=app-developer@potterwell.com
+# Optional case alerts: leave blank until the dedicated mailbox is tested.
+SUPPORT_INBOX_EMAIL=
 SERVER_TOKEN_SECRET=<independent random secret, at least 32 characters>
 EARLY_ACCESS_PII_KEY=<independent random secret, at least 32 characters>
 EARLY_ACCESS_TOKEN_SECRET=<independent random secret, at least 32 characters>
@@ -118,7 +119,7 @@ The public signup page is `https://ninebelow.potterwell.com/early-access`. Regis
 
 Before opening it:
 
-1. Configure SMTP with `donotreply@potterwell.com` as the authenticated sender and reply-to address, plus SPF, DKIM, and DMARC records. Keep `app-developer@potterwell.com` as the monitored internal support destination.
+1. Configure SMTP with `donotreply@potterwell.com` as the authenticated sender and reply-to address, plus SPF, DKIM, and DMARC records. Monitor the authenticated Support Inbox. Only after verifying direct delivery to a separate, monitored mailbox, set `SUPPORT_INBOX_EMAIL=support@potterwell.com` for reference-only alerts. Other values and admin recovery addresses disable alerts. Keep all recovery addresses separate.
 2. Configure both early-access secrets and the Potterwell postal address.
 3. Leave `EARLY_ACCESS_CAMPAIGN_EMAIL_ENABLED=0` while testing confirmation, preferences, and unsubscribe with staff addresses.
 4. In Admin Console > Early Access, confirm every readiness indicator is green and open registration with an audit reason.

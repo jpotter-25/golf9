@@ -103,7 +103,11 @@ async function api(path, options = {}) {
     },
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Request failed: ${res.status}`);
+  if (!res.ok) {
+    throw Object.assign(new Error(body.error || `Request failed: ${res.status}`), {
+      status: res.status, code: body.code,
+    });
+  }
   return body;
 }
 
@@ -136,6 +140,7 @@ function bindTabs() {
       document.querySelectorAll('.tab').forEach(item => item.classList.remove('active'));
       button.classList.add('active');
       document.querySelector(`#${button.dataset.tab}`)?.classList.add('active');
+      if (button.dataset.tab !== 'admins') clearReplacement();
       updateWorkspaceHeading(button.dataset.tab);
       startHealthPolling();
       if (button.dataset.tab === 'invites') loadInvites();
@@ -205,9 +210,11 @@ function bindConsoleActions() {
   document.querySelector('#toggleConsoleDensity')?.addEventListener('click', toggleConsoleDensity);
   document.querySelector('#logoutButton').addEventListener('click', async () => {
     stopHealthPolling();
+    clearReplacement();
     await api('/auth/logout', { method: 'POST' }).catch(() => null);
     location.reload();
   });
+  document.querySelector('#healthSignIn')?.addEventListener('click', () => location.reload());
   document.querySelector('#refreshHealth')?.addEventListener('click', () => loadHealth({ force: true }));
   document.querySelector('#searchPlayers').addEventListener('click', searchPlayers);
   document.querySelector('#playerSearch').addEventListener('keydown', event => {
@@ -287,6 +294,12 @@ function bindConsoleActions() {
     if (event.key === 'Enter') loadClubs();
   });
   document.querySelector('#loadAdmins').addEventListener('click', loadAdmins);
+  document.querySelector('#replaceRecoveryForm').addEventListener('submit', replaceMyRecoveryCodes);
+  document.querySelector('#forgetReplacement').addEventListener('click', clearReplacement);
+  document.querySelector('#ownRecovery').addEventListener('toggle', event => {
+    if (!event.currentTarget.open) clearReplacement();
+  });
+  window.addEventListener('pagehide', clearReplacement);
   document.querySelector('#adminCreateForm').addEventListener('submit', createAdmin);
   document.querySelector('#loadAudit').addEventListener('click', loadAudit);
 }
@@ -322,6 +335,8 @@ function renderHealthReport(health) {
   const indicator = document.querySelector('#healthTabIndicator');
   if (!overall || !message || !summary || !grid || !events || !indicator) return;
 
+  document.querySelector('#healthSignIn')?.classList.add('hidden');
+  document.querySelector('#refreshHealth')?.classList.remove('hidden');
   overall.textContent = healthStatusSummary(health);
   overall.className = `health-heading health-${health.status}`;
   message.textContent = `Last checked ${new Date(health.checkedAt).toLocaleString()}. The Health badge remains live throughout the admin console.`;
@@ -381,24 +396,41 @@ function renderHealthReport(health) {
 }
 
 function renderHealthFailure(error) {
-  const overall = document.querySelector('#healthOverall');
-  const message = document.querySelector('#healthMessage');
-  const grid = document.querySelector('#healthGrid');
-  const indicator = document.querySelector('#healthTabIndicator');
-  if (overall) {
-    overall.textContent = 'Health report unavailable';
-    overall.className = 'health-heading health-critical';
+  const denied = error.status === 401 || error.status === 403;
+  const mfa = error.code === 'ADMIN_MFA_REQUIRED';
+  const signIn = error.status === 401 || mfa || error.code === 'ADMIN_MFA_ENROLLMENT_REQUIRED';
+  if (denied) {
+    stopHealthPolling();
+    clearReplacement();
   }
-  if (message) message.textContent = `${error.message} Try Refresh now and review the Railway deployment logs if the problem continues.`;
-  if (grid) grid.innerHTML = '<div class="panel error">The authenticated health endpoint did not return a report.</div>';
+  const title = mfa ? 'Verification expired' : signIn ? 'Sign in required'
+    : denied ? 'Health access denied' : 'Health report unavailable';
+  const overall = document.querySelector('#healthOverall');
+  if (overall) {
+    overall.textContent = title;
+    overall.className = 'health-heading health-unknown';
+  }
+  const message = document.querySelector('#healthMessage');
+  if (message) {
+    message.textContent = signIn ? 'Sign in again to resume live checks. This is not a service alert.'
+      : denied ? 'Your session cannot access this report. Check permissions with an owner.'
+        : 'No current report. Refresh now and check Railway if the problem continues.';
+  }
+  for (const id of ['healthSummary', 'healthGrid', 'healthEvents']) {
+    document.querySelector('#' + id)?.replaceChildren();
+  }
+  document.querySelector('#healthSignIn')?.classList.toggle('hidden', !signIn);
+  document.querySelector('#refreshHealth')?.classList.toggle('hidden', signIn);
+  const indicator = document.querySelector('#healthTabIndicator');
   if (indicator) {
-    indicator.className = 'health-tab-indicator health-critical';
-    indicator.setAttribute('aria-label', 'Health status: Critical');
+    indicator.className = 'health-tab-indicator health-unknown';
+    indicator.title = 'Health status: ' + title;
+    indicator.setAttribute('aria-label', indicator.title);
   }
 }
 
 async function loadHealth({ force = false } = {}) {
-  if (healthRequestInFlight && !force) return;
+  if (healthRequestInFlight) return;
   const refreshButton = document.querySelector('#refreshHealth');
   healthRequestInFlight = true;
   if (refreshButton) {
@@ -1310,7 +1342,10 @@ async function runEarlyAccessCampaignAction(campaign, action) {
 }
 
 async function loadTickets() {
-  const { tickets } = await api('/support/tickets');
+  const { tickets, staffAlertsEnabled } = await api('/support/tickets');
+  document.querySelector('#supportAlertStatus').textContent = staffAlertsEnabled
+    ? 'Staff email alerts contain only a case reference and a link to this console.'
+    : 'Staff email alerts are off. Check this inbox for new requests and replies.';
   const output = document.querySelector('#tickets');
   output.replaceChildren(...tickets.map(ticket => {
     const card = document.createElement('div');
@@ -3511,10 +3546,61 @@ async function removeClubMember(userId) {
   await loadClub(selectedClub.clubId);
 }
 
+let replacementTimer;
+let replacementGeneration = 0;
+
+function clearReplacement() {
+  replacementGeneration++;
+  clearTimeout(replacementTimer);
+  const panel = document.querySelector('#ownRecovery');
+  if (!panel) return;
+  panel.open = false;
+  const form = document.querySelector('#replaceRecoveryForm');
+  form.reset();
+  form.classList.remove('hidden');
+  document.querySelector('#replacementStatus').textContent = '';
+  document.querySelector('#replacementCodes').replaceChildren();
+  document.querySelector('#replacementResult').classList.add('hidden');
+}
+
+async function replaceMyRecoveryCodes(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  if (button.disabled || !form.reportValidity()) return;
+  const generation = ++replacementGeneration;
+  const message = document.querySelector('#replacementStatus');
+  button.disabled = true;
+  message.textContent = 'Saving new codes…';
+  const code = form.elements.code.value;
+  form.reset();
+  try {
+    const { recoveryCodes } = await api('/auth/mfa/recovery-codes/replace', {
+      method: 'POST', body: JSON.stringify({ code, confirmed: true }),
+    });
+    loadAdmins();
+    if (generation !== replacementGeneration || !document.querySelector('#ownRecovery').open) return;
+    form.classList.add('hidden');
+    message.textContent = 'Save these one-use codes separately from your phone. They disappear in two minutes or when you leave this tab.';
+    document.querySelector('#replacementCodes').replaceChildren(...recoveryCodes.map(value => {
+      const item = document.createElement('span');
+      item.textContent = value;
+      return item;
+    }));
+    document.querySelector('#replacementResult').classList.remove('hidden');
+    replacementTimer = setTimeout(clearReplacement, 120_000);
+  } catch (error) {
+    if (generation === replacementGeneration) message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadAdmins() {
   const output = document.querySelector('#adminAccountsOutput');
   try {
-    const { admins, roles, recovery } = await api('/admins');
+    const { admins, roles, recovery, canReplaceOwnRecoveryCodes } = await api('/admins');
+    document.querySelector('#ownRecovery').classList.toggle('hidden', !canReplaceOwnRecoveryCodes);
     adminAccountsCache = admins || [];
     adminRolesCache = roles || [];
     const banner = document.querySelector('#adminRecoveryBanner');

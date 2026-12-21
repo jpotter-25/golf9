@@ -190,6 +190,8 @@ import {
   addRequesterSupportReply,
   validateSignupInvite,
   verifyAdminMfa,
+  canReplaceOwnRecoveryCodes,
+  replaceOwnRecoveryCodes,
   writeAudit,
 } from './admin.js';
 import {
@@ -312,15 +314,16 @@ const ADMIN_SMTP_HOST = String(process.env.ADMIN_SMTP_HOST || '').trim();
 const ADMIN_SMTP_PORT = Number(process.env.ADMIN_SMTP_PORT || 587);
 const ADMIN_SMTP_USER = String(process.env.ADMIN_SMTP_USER || '').trim();
 const ADMIN_SMTP_PASS = String(process.env.ADMIN_SMTP_PASS || '').trim();
-const ADMIN_SMTP_FROM = String(process.env.ADMIN_SMTP_FROM || process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim();
+const ADMIN_SMTP_FROM = String(process.env.ADMIN_SMTP_FROM || '').trim();
 const ADMIN_SMTP_SECURE = ['1', 'true', 'yes'].includes(String(process.env.ADMIN_SMTP_SECURE || '').trim().toLowerCase());
 const ADMIN_SMTP_CONNECTION_TIMEOUT_MS = positiveTimeout(process.env.ADMIN_SMTP_CONNECTION_TIMEOUT_MS, 10_000);
 const ADMIN_SMTP_GREETING_TIMEOUT_MS = positiveTimeout(process.env.ADMIN_SMTP_GREETING_TIMEOUT_MS, 10_000);
 const ADMIN_SMTP_SOCKET_TIMEOUT_MS = positiveTimeout(process.env.ADMIN_SMTP_SOCKET_TIMEOUT_MS, 20_000);
-const SUPPORT_INBOX_EMAIL = String(process.env.SUPPORT_INBOX_EMAIL || 'app-developer@potterwell.com').trim();
+// Opt in only after testing the dedicated mailbox. Legacy owner addresses fail closed.
+const SUPPORT_INBOX_EMAIL = String(process.env.SUPPORT_INBOX_EMAIL || '').trim().toLowerCase();
 const EARLY_ACCESS_CAMPAIGN_EMAIL_ENABLED = process.env.EARLY_ACCESS_CAMPAIGN_EMAIL_ENABLED === '1';
 const EARLY_ACCESS_POSTAL_ADDRESS = String(process.env.EARLY_ACCESS_POSTAL_ADDRESS || '').trim();
-const EARLY_ACCESS_REPLY_TO = String(process.env.EARLY_ACCESS_REPLY_TO || SUPPORT_INBOX_EMAIL).trim();
+const EARLY_ACCESS_REPLY_TO = String(process.env.EARLY_ACCESS_REPLY_TO || 'donotreply@potterwell.com').trim();
 const EARLY_ACCESS_EMAILS_PER_MINUTE = Math.max(1, Math.min(600, Number(process.env.EARLY_ACCESS_EMAILS_PER_MINUTE) || 60));
 const adminEmailTestOutbox = [];
 let adminSmtpTransport = null;
@@ -1244,7 +1247,15 @@ function eraseLinkedEarlyAccessFeedback(signupIds, at = Date.now()) {
   return erased;
 }
 
+function isRecoveryMailbox(email) {
+  const address = String(email || '').trim().toLowerCase();
+  return address === 'app-developer@potterwell.com'
+    || adminStore.admins.some(admin => admin.email && admin.email.toLowerCase() === address);
+}
+
 async function sendSupportEmailQuietly(message, metadata = {}) {
+  // Also guard requester-provided recipients without revealing admin membership in public responses.
+  if (isRecoveryMailbox(message.to)) return false;
   try {
     await sendTransactionalEmail(message, metadata);
     return true;
@@ -1252,6 +1263,22 @@ async function sendSupportEmailQuietly(message, metadata = {}) {
     console.error('Support email delivery failed:', redactEarlyAccessError(error?.message || error));
     return false;
   }
+}
+
+function supportAlertsEnabled() {
+  return SUPPORT_INBOX_EMAIL === 'support@potterwell.com'
+    && adminRecoveryEmailEnabled()
+    && !isRecoveryMailbox(SUPPORT_INBOX_EMAIL);
+}
+
+function notifySupportStaff({ publicReference, ticketId }, isReply = false) {
+  if (!supportAlertsEnabled()) return;
+  // Never put requester input, addresses or private tracking links in staff mail.
+  return sendSupportEmailQuietly({
+    to: SUPPORT_INBOX_EMAIL,
+    subject: `[${publicReference}] ${isReply ? 'Requester replied' : 'New support request'}`,
+    text: `Open case ${publicReference} in the authenticated Support Inbox at ${ADMIN_PUBLIC_URL}`,
+  }, { type: isReply ? 'support-requester-reply' : 'support-opened-staff', ticketId });
 }
 
 async function sendPublicSupportOpened(ticket, accessToken) {
@@ -1274,23 +1301,7 @@ async function sendPublicSupportOpened(ticket, accessToken) {
         'Keep this link private. It provides access to your support conversation.',
       ].join('\n'),
     }, { type: 'support-opened-requester', ticketId: ticket.ticketId }),
-    sendSupportEmailQuietly({
-      to: SUPPORT_INBOX_EMAIL,
-      replyTo: ticket.contactEmail,
-      subject: `[${ticket.publicReference}] ${ticket.subject}`,
-      text: [
-        `New ${sourceLabel} support request`,
-        '',
-        `Case: ${ticket.publicReference}`,
-        `From: ${ticket.contactName} <${ticket.contactEmail}>`,
-        `Category: ${ticket.category}`,
-        `Source page: ${ticket.website || 'not supplied'}`,
-        '',
-        ticket.message,
-        '',
-        `Manage this case at ${ADMIN_PUBLIC_URL}`,
-      ].join('\n'),
-    }, { type: 'support-opened-staff', ticketId: ticket.ticketId }),
+    notifySupportStaff(ticket),
   ]);
 }
 
@@ -1824,9 +1835,14 @@ function saveStore() {
     postgresStore.scheduleSave(storeSnapshot);
     return;
   }
-  const snapshot = storeSnapshot();
+  writeLocalSnapshot(storeSnapshot());
+}
+
+function writeLocalSnapshot(snapshot) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
+  const stagedFile = DATA_FILE + '.pending';
+  fs.writeFileSync(stagedFile, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+  fs.renameSync(stagedFile, DATA_FILE);
 }
 
 function providerRoute(handler) {
@@ -1836,6 +1852,22 @@ function providerRoute(handler) {
       if (!res.headersSent) res.status(503).json({ error: 'Account services are temporarily unavailable. Please try again.' });
     });
   };
+}
+
+function persistRecoveryCodes(adminId, hashes) {
+  const stagedSnapshot = () => {
+    const snapshot = storeSnapshot();
+    snapshot.admins = snapshot.admins.map(admin => admin.adminId === adminId
+      ? { ...admin, mfaRecoveryCodeHashes: hashes } : admin);
+    return snapshot;
+  };
+  if (postgresStore) {
+    if (!persistenceWriterReady || postgresStore.runtimeStatus().lastSaveErrorCode === 'STALE_STATE_WRITE') {
+      throw new Error('Recovery storage unavailable.');
+    }
+    return postgresStore.saveCritical(stagedSnapshot);
+  }
+  writeLocalSnapshot(stagedSnapshot());
 }
 
 async function persistProviderState() {
@@ -4860,6 +4892,41 @@ app.use('/assets/cosmetics', express.static(ASSET_UPLOAD_DIR, {
   },
 }));
 
+// A critical save stages new hashes outside the live store. Keep account changes
+// serialized for that interval, without stopping reads, logout or player traffic.
+let adminMfaWrite = false;
+app.use(['/admin/api/auth/mfa', '/admin/api/auth/recovery/complete', '/admin/api/admins'], (req, res, next) => {
+  if (adminMfaWrite && req.method !== 'GET') {
+    return res.status(409).json({ error: 'Admin credentials are being updated. Try again shortly.' });
+  }
+  return next();
+});
+
+function adminMfaAction(action) {
+  return async (req, res) => {
+    adminMfaWrite = true;
+    try {
+      const result = await action(req);
+      if (result.changed || !result.error) saveStore();
+      if (result.error) return res.status(result.status || 403).json({ error: result.error });
+      if (result.recoveryCodes) {
+        if (!adminStore.adminSessions.some(session => session.token === req.admin.session.token)) {
+          return res.status(401).json({ error: 'Sign in again to replace recovery codes.' });
+        }
+        return res.json({ recoveryCodes: result.recoveryCodes });
+      }
+      return res.json(result);
+    } catch {
+      return res.status(503).json({ error: 'Could not confirm the save. Keep your authenticator and try again.' });
+    } finally {
+      adminMfaWrite = false;
+    }
+  };
+}
+
+app.post('/admin/api/auth/mfa/recovery-codes/replace', requireAdmin(adminStore, 'admin:write'),
+  adminMfaAction(req => replaceOwnRecoveryCodes(adminStore, req, persistRecoveryCodes)));
+
 app.get('/admin/api/auth/recovery/config', (_req, res) => {
   res.json({ enabled: adminRecoveryEmailEnabled() });
 });
@@ -4898,15 +4965,11 @@ app.post('/admin/api/auth/login', (req, res) => {
   return res.json(result);
 });
 
-app.post('/admin/api/auth/mfa/verify', (req, res) => {
+app.post('/admin/api/auth/mfa/verify', adminMfaAction(req => {
   const cookieToken = String(req.headers.cookie || '').match(/(?:^|;\s*)golf9_admin=([^;]+)/)?.[1];
   const headerToken = req.headers.authorization?.replace(/^Bearer\s+/i, '');
-  const result = verifyAdminMfa(adminStore, req, decodeURIComponent(cookieToken || headerToken || ''), req.body?.code);
-  if (result.changed) saveStore();
-  if (result.error) return res.status(result.status || 403).json({ error: result.error });
-  saveStore();
-  return res.json(result);
-});
+  return verifyAdminMfa(adminStore, req, decodeURIComponent(cookieToken || headerToken || ''), req.body?.code, persistRecoveryCodes);
+}));
 
 app.post('/admin/api/auth/mfa/enroll/start', async (req, res) => {
   const cookieToken = String(req.headers.cookie || '').match(/(?:^|;\s*)golf9_admin=([^;]+)/)?.[1];
@@ -5520,8 +5583,9 @@ app.post('/admin/api/live-ops/revisions/:revisionId/restore', requireAdmin(admin
   }
 });
 
-app.get('/admin/api/admins', requireAdmin(adminStore, 'admin:write'), (_req, res) => {
+app.get('/admin/api/admins', requireAdmin(adminStore, 'admin:write'), (req, res) => {
   res.json({
+    canReplaceOwnRecoveryCodes: canReplaceOwnRecoveryCodes(req.admin),
     admins: adminAccounts(adminStore),
     roles: adminRoleOptions(),
     recovery: { enabled: adminRecoveryEmailEnabled() },
@@ -6017,6 +6081,7 @@ app.post('/admin/api/users/:userId/moderation', requireAdmin(adminStore, 'modera
 app.get('/admin/api/support/tickets', requireAdmin(adminStore, 'support:read'), (req, res) => {
   const includePii = adminHasPermission(req.admin.admin, 'support:piiRead');
   return res.json({
+    staffAlertsEnabled: supportAlertsEnabled(),
     tickets: adminTickets(adminStore, req.query.status, { includePii }).map(ticket => hydrateEarlyAccessSupportTicket(ticket, {
       includePii: includePii && adminHasPermission(req.admin.admin, 'earlyAccess:piiRead'),
     })),
@@ -6935,22 +7000,11 @@ app.post('/support/public/:reference/replies', publicSupportRateLimit, (req, res
   saveStore();
   res.json({
     ok: true,
-    emailDelivery: adminRecoveryEmailEnabled() ? 'queued' : 'not_configured',
+    emailDelivery: supportAlertsEnabled() ? 'queued' : 'not_configured',
   });
   queueSupportEmail(
     `Support case ${result.ticket.publicReference} reply email delivery`,
-    () => sendSupportEmailQuietly({
-      to: SUPPORT_INBOX_EMAIL,
-      replyTo: result.ticket.contactEmail,
-      subject: `[${result.ticket.publicReference}] Requester replied`,
-      text: [
-        `${result.ticket.contactName} replied to ${result.ticket.publicReference}.`,
-        '',
-        String(req.body?.message || '').trim(),
-        '',
-        `Manage this case at ${ADMIN_PUBLIC_URL}`,
-      ].join('\n'),
-    }, { type: 'support-requester-reply', ticketId: result.ticket.ticketId }),
+    () => notifySupportStaff(result.ticket, true),
   );
 });
 

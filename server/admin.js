@@ -541,6 +541,7 @@ export function ensureBootstrapAdmin(store, env = process.env) {
   const username = safeString(env.ADMIN_BOOTSTRAP_USER || '', 40);
   const password = String(env.ADMIN_BOOTSTRAP_PASSWORD || '');
   const email = normalizeEmail(env.ADMIN_BOOTSTRAP_EMAIL);
+  if (email === 'support@potterwell.com') throw new Error('Use a private ADMIN_BOOTSTRAP_EMAIL, not the public support inbox.');
   const mfaCode = String(env.ADMIN_BOOTSTRAP_MFA_CODE || '').trim();
   if (store.admins.length) {
     if (!email) return false;
@@ -648,6 +649,7 @@ function assertAdminNameAvailable(store, displayName, currentAdminId = null) {
 function assertAdminEmailAvailable(store, email, currentAdminId = null) {
   const normalized = normalizeEmail(email);
   if (!normalized) return { error: 'A valid admin email is required.' };
+  if (normalized === 'support@potterwell.com') return { error: 'Use a private admin address, not the public support inbox.' };
   const exists = store.admins.some(admin => admin.adminId !== currentAdminId && admin.email && admin.email === normalized);
   if (exists) return { error: 'Admin email is already in use.' };
   return { email: normalized };
@@ -879,7 +881,7 @@ export async function requestAdminPasswordRecovery(store, req, identifier, sendR
   normalizeAdminStore(store);
   pruneRecoveryRequests(store);
   const admin = findRecoveryAdmin(store, identifier);
-  if (!admin || !admin.email) return { ok: true, changed: false };
+  if (!admin || !admin.email || admin.email === 'support@potterwell.com') return { ok: true, changed: false };
   const recentRequest = store.adminRecoveryRequests
     .filter(item => item.adminId === admin.adminId && !item.usedAt && item.expiresAt > now())
     .sort((a, b) => b.createdAt - a.createdAt)[0];
@@ -947,12 +949,29 @@ export function completeAdminPasswordRecovery(store, req, body = {}) {
   return { ok: true, admin: publicAdmin(admin), changed: true };
 }
 
-export function verifyAdminMfa(store, req, token, code, env = process.env) {
+export async function verifyAdminMfa(store, req, token, code, persist, env = process.env) {
   const auth = authenticateAdmin(store, token);
   if (!auth) return { error: 'Admin authentication required.' };
+  const result = verifyAdminFactor(store, req, auth, code, env, false);
+  if (!result.remainingHashes) return result;
+  // Commit the spent code before granting MFA, even if the process stops immediately after login.
+  const { adminId } = auth.admin;
+  writeAudit(store, req, auth.admin, 'admin.login.recovery_code.requested', { adminId });
+  try {
+    await persist(adminId, result.remainingHashes);
+    store.admins.find(admin => admin.adminId === adminId).mfaRecoveryCodeHashes = result.remainingHashes;
+  } catch {
+    return { error: 'Recovery storage is unavailable. Try your authenticator.', status: 503, changed: true };
+  }
+  const current = authenticateAdmin(store, token);
+  if (!current) return { error: 'Admin authentication required.', status: 401 };
+  return completeAdminMfa(store, req, current, true);
+}
+
+function verifyAdminFactor(store, req, auth, code, env, totpOnly) {
   const normalizedCode = String(code || '').trim();
   let valid = false;
-  let usedRecoveryCode = false;
+  let remainingHashes;
   let acceptedTotpCounter = null;
   if (auth.admin.mfaLockedUntil && auth.admin.mfaLockedUntil > now()) {
     return { error: 'Invalid authenticator or recovery code.', status: 429 };
@@ -965,16 +984,15 @@ export function verifyAdminMfa(store, req, token, code, env = process.env) {
     } catch {
       return { error: 'Authenticator configuration is unavailable. Contact an owner administrator.' };
     }
-    if (!valid) {
+    if (!valid && !totpOnly) {
       const recoveryHash = recoveryMfaHash(auth.admin.adminId, normalizedCode);
       const recoveryIndex = auth.admin.mfaRecoveryCodeHashes.findIndex(hash => safeHashEqual(hash, recoveryHash));
       if (recoveryIndex >= 0) {
-        auth.admin.mfaRecoveryCodeHashes.splice(recoveryIndex, 1);
+        remainingHashes = auth.admin.mfaRecoveryCodeHashes.filter((_, index) => index !== recoveryIndex);
         valid = true;
-        usedRecoveryCode = true;
       }
     }
-  } else if (auth.admin.mfaMethod === 'legacy' && auth.admin.mfaSecretHash) {
+  } else if (!totpOnly && auth.admin.mfaMethod === 'legacy' && auth.admin.mfaSecretHash) {
     valid = credentialVerifierMatches(
       auth.admin.mfaSecretHash,
       hashValue(normalizedCode),
@@ -996,6 +1014,13 @@ export function verifyAdminMfa(store, req, token, code, env = process.env) {
   auth.admin.mfaFailedAttempts = 0;
   auth.admin.mfaLockedUntil = null;
   if (acceptedTotpCounter !== null) auth.admin.lastAcceptedTotpCounter = acceptedTotpCounter;
+  if (remainingHashes) return { remainingHashes };
+  if (!totpOnly) return completeAdminMfa(store, req, auth, false);
+  auth.session.mfaVerifiedAt = now();
+  return { changed: true };
+}
+
+function completeAdminMfa(store, req, auth, usedRecoveryCode) {
   auth.session.mfaVerifiedAt = now();
   writeAudit(store, req, auth.admin, usedRecoveryCode ? 'admin.login.recovery_code' : 'admin.login.completed', { adminId: auth.admin.adminId });
   return {
@@ -1003,6 +1028,46 @@ export function verifyAdminMfa(store, req, token, code, env = process.env) {
     mfaEnrollmentRequired: !!auth.session.mfaEnrollmentRequired,
     recoveryCodesRemaining: auth.admin.mfaRecoveryCodeHashes.length,
   };
+}
+
+export function canReplaceOwnRecoveryCodes({ admin, session }) {
+  return admin.role === 'owner' && admin.mfaEnabled !== false && admin.mfaMethod === 'totp'
+    && !!admin.mfaSecretEncrypted && !session.mfaEnrollmentRequired && !!session.mfaVerifiedAt
+    && now() - session.mfaVerifiedAt <= ADMIN_MFA_TTL_MS;
+}
+
+// The route serializes credential changes while the staged hashes are written.
+// No previous codes are invalidated in memory until persistence acknowledges the write.
+export async function replaceOwnRecoveryCodes(store, req, persist, env = process.env) {
+  const auth = req.admin;
+  if (!canReplaceOwnRecoveryCodes(auth)) {
+    return { error: 'A verified owner with an authenticator is required.', status: 403 };
+  }
+  const { code, confirmed } = req.body || {};
+  if (confirmed !== true || typeof code !== 'string' || !/^\d{6}$/.test(code) || 'adminId' in req.body) {
+    return { error: 'Confirm replacement and enter a new six-digit authenticator code.', status: 400 };
+  }
+  const verification = verifyAdminFactor(store, req, auth, code, env, true);
+  if (verification.error) {
+    if (verification.changed) verification.error = 'Wait for a fresh authenticator code and try again.';
+    return verification;
+  }
+  const { adminId } = auth.admin;
+  const recoveryCodes = generateRecoveryCodes();
+  const hashes = recoveryCodes.map(value => recoveryMfaHash(adminId, value));
+  writeAudit(store, req, auth.admin, 'admin.mfa.recovery_codes.requested', { adminId });
+  try {
+    await persist(adminId, hashes);
+  } catch {
+    writeAudit(store, req, auth.admin, 'admin.mfa.recovery_codes.failed', { adminId });
+    return { error: 'Could not confirm the save. Keep your authenticator and retry with a fresh code.', status: 503, changed: true };
+  }
+  // Normalization during another request or snapshot can recreate the admin objects.
+  store.admins.find(admin => admin.adminId === adminId).mfaRecoveryCodeHashes = hashes;
+  writeAudit(store, req, auth.admin, 'admin.mfa.recovery_codes.replaced', { adminId }, {
+    recoveryCodeCount: recoveryCodes.length,
+  });
+  return { recoveryCodes, changed: true };
 }
 
 export async function startAdminMfaEnrollment(store, req, token, env = process.env) {
@@ -1088,7 +1153,7 @@ export function requireAdmin(store, permission = null) {
       return res.status(403).json({ error: 'Authenticator enrollment required.', code: 'ADMIN_MFA_ENROLLMENT_REQUIRED' });
     }
     if (auth.admin.mfaEnabled !== false && (!auth.session.mfaVerifiedAt || now() - auth.session.mfaVerifiedAt > ADMIN_MFA_TTL_MS)) {
-      return res.status(403).json({ error: 'Admin MFA verification required.' });
+      return res.status(403).json({ error: 'Admin MFA verification required.', code: 'ADMIN_MFA_REQUIRED' });
     }
     if (permission && !adminHasPermission(auth.admin, permission)) return res.status(403).json({ error: 'Admin permission denied.' });
     req.admin = auth;
