@@ -83,10 +83,10 @@ The campaign editor escapes staff-entered text and renders Potterwell-controlled
 ## Android wave procedure
 
 1. Filter for confirmed applicants interested in Android.
-2. Select the intended candidates and move them to `selected`, recording an audit reason.
-3. Send a **selection** campaign in a small wave.
+2. Keep confirmed candidates at `waitlisted`. Moving them to `selected` manually excludes them from a selection campaign.
+3. Preview the **selection** audience and schedule a small wave. Scheduling sets `selected`; successful sending sets `onboarding`.
 4. Candidates complete private onboarding. They can provide the Google account used for Google Play, device model, and OS version, and must acknowledge the testing expectations and feedback instructions.
-5. Review completed onboarding and move qualified candidates to `ready`.
+5. Completed onboarding sets `ready` automatically. Review these candidates before issuing access.
 6. Export the Google Play tester CSV as an Owner or Admin. The export protects cells against spreadsheet-formula injection.
 7. Import the addresses into the intended Google Play closed-testing list and verify the closed-test opt-in URL.
 8. Confirm the game invite gate is enabled with `REQUIRE_INVITE_CODE=1`.
@@ -99,9 +99,9 @@ Do not use the general CSV when Google Play tester format is required. Keep test
 ## iOS wave procedure
 
 1. Filter for confirmed applicants interested in iOS.
-2. Move the chosen candidates to `selected` with an audit reason.
-3. Send a **selection** campaign and have candidates complete onboarding.
-4. Move qualified candidates to `ready`.
+2. Keep confirmed candidates at `waitlisted` for selection eligibility.
+3. Preview the **selection** audience and schedule a small wave. Scheduling sets `selected`; successful sending sets `onboarding`.
+4. Completed onboarding sets `ready` automatically. Review these candidates before issuing access.
 5. Create or verify a limited TestFlight public link for the intended build and tester limit.
 6. Confirm the game invite gate is enabled with `REQUIRE_INVITE_CODE=1`.
 7. Compose an **access** campaign with the TestFlight URL, start date, testing focus, and feedback instructions.

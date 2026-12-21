@@ -31,7 +31,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: ${{ matrix.package }}/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            ${{ matrix.package }}/package-lock.json
+      - name: Install Railway schema for deployment configuration tests
+        if: matrix.package == 'server'
+        working-directory: .
+        run: npm ci --include=dev
       - run: npm ci --include=dev
       - run: npm test
       - if: matrix.package == 'client'

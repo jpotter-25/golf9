@@ -963,6 +963,7 @@ test('turn push waits until the active player backgrounds or disconnects', async
       outbox = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
       const turnMessages = outbox.messages.filter(message => message.data?.type === 'turn');
       assert.equal(turnMessages.length, 1);
+      assert.equal(turnMessages[0].channelId, 'game-alerts');
       assert.equal(turnMessages[0].data.roomCode, code);
       assert.equal(turnMessages[0].data.displayName, game.players[game.currentPlayerIndex].name);
     } finally {
