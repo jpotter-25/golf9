@@ -8,6 +8,18 @@ import { logError } from '../utils/logger';
 
 const CHANNEL_ID = 'game-alerts';
 let currentExpoPushToken: string | null = null;
+let registrationVersion = 0;
+let lastSyncedSession: string | null = null;
+let pendingWrite = Promise.resolve();
+
+// A late HTTP response must never undo a subsequent opt-out or account switch.
+function syncInOrder(version: number, write: () => Promise<void>) {
+  const next = pendingWrite.then(() => {
+    if (version === registrationVersion) return write();
+  });
+  pendingWrite = next.catch(() => {});
+  return next;
+}
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -34,50 +46,68 @@ async function ensureAndroidChannel() {
 
 async function getPermissionStatus() {
   const existing = await Notifications.getPermissionsAsync();
-  if (existing.status === 'granted') return existing.status;
+  if (existing.status !== 'undetermined' || !existing.canAskAgain) return existing.status;
   const requested = await Notifications.requestPermissionsAsync();
   return requested.status;
 }
 
 export async function registerPushNotifications(authToken: string) {
   if (Platform.OS === 'web') return { status: 'unsupported' as const };
-
+  const version = ++registrationVersion;
   try {
     await ensureAndroidChannel();
     const permission = await getPermissionStatus();
-    if (permission !== 'granted') return { status: 'denied' as const };
+    if (version !== registrationVersion) return { status: 'cancelled' as const };
+    if (permission !== 'granted') {
+      if (currentExpoPushToken || lastSyncedSession !== authToken) await unregisterPushNotifications(authToken, true);
+      return { status: 'denied' as const };
+    }
 
     const easProjectId = projectId();
     if (!easProjectId) return { status: 'missing-project-id' as const };
 
     const expoPushToken = (await Notifications.getExpoPushTokenAsync({ projectId: easProjectId })).data;
     const deviceId = await getInstallId();
-    currentExpoPushToken = expoPushToken;
-    await api.registerPushToken(authToken, {
-      expoPushToken,
-      deviceId,
-      platform: Platform.OS === 'ios' ? 'ios' : 'android',
+    if (version !== registrationVersion) return { status: 'cancelled' as const };
+    await syncInOrder(version, async () => {
+      if (currentExpoPushToken === expoPushToken && lastSyncedSession === authToken) return;
+      lastSyncedSession = null;
+      await api.registerPushToken(authToken, {
+        expoPushToken,
+        deviceId,
+        platform: Platform.OS === 'ios' ? 'ios' : 'android',
+      });
+      currentExpoPushToken = expoPushToken;
+      lastSyncedSession = authToken;
     });
-    return { status: 'registered' as const, expoPushToken };
-  } catch (error) {
-    logError(error, { area: 'push-register' });
+    if (version !== registrationVersion) return { status: 'cancelled' as const };
+    return { status: 'registered' as const };
+  } catch {
+    logError('Push registration failed', { area: 'push-register' });
     return { status: 'error' as const };
   }
 }
 
-export async function unregisterPushNotifications(authToken: string) {
+export async function unregisterPushNotifications(authToken: string, denied = false) {
   if (Platform.OS === 'web') return { status: 'unsupported' as const };
-
+  const version = ++registrationVersion;
+  lastSyncedSession = null;
   try {
     const deviceId = await getInstallId();
-    await api.unregisterPushToken(authToken, {
-      expoPushToken: currentExpoPushToken || undefined,
-      deviceId,
+    if (version !== registrationVersion) return { status: 'cancelled' as const };
+    await syncInOrder(version, async () => {
+      lastSyncedSession = null;
+      await api.unregisterPushToken(authToken, {
+        expoPushToken: currentExpoPushToken || undefined,
+        deviceId,
+      });
+      currentExpoPushToken = null;
+      lastSyncedSession = denied ? authToken : null;
     });
-    currentExpoPushToken = null;
+    if (version !== registrationVersion) return { status: 'cancelled' as const };
     return { status: 'unregistered' as const };
-  } catch (error) {
-    logError(error, { area: 'push-unregister' });
+  } catch {
+    logError('Push removal failed', { area: 'push-unregister' });
     return { status: 'error' as const };
   }
 }

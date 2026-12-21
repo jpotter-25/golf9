@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleProp,
@@ -224,7 +225,7 @@ function GlobalTopBar() {
               <Text style={styles.settingsSectionLabel}>Alerts and audio</Text>
               <SettingsToggle Icon={Volume2} label="Sound" value={prefs.sound} onValueChange={value => updatePrefs({ sound: value })} />
               <SettingsToggle Icon={Music2} label="Music" value={prefs.music} onValueChange={value => updatePrefs({ music: value })} />
-              <SettingsToggle Icon={Bell} label="Pop-up Notifications" value={prefs.turnAlerts} onValueChange={value => updatePrefs({ turnAlerts: value })} />
+              <SettingsToggle Icon={Bell} label={Platform.OS === 'web' ? 'Turn popups' : 'Popups & push alerts'} value={prefs.turnAlerts} onValueChange={value => updatePrefs({ turnAlerts: value })} />
               <SettingsToggle Icon={Zap} label="Vibration" value={prefs.vibrate} onValueChange={value => updatePrefs({ vibrate: value })} />
               <View style={styles.settingsDivider} />
               <Text style={styles.settingsSectionLabel}>Game help</Text>

@@ -2531,7 +2531,7 @@ export default function GameScreen({ route, navigation }: Props) {
                     <Text style={styles.settingsSectionTitle}>Turn Alerts</Text>
                   </View>
                   <View style={styles.settingsRow}>
-                    <Text style={styles.settingsLabel}>Popups</Text>
+                    <Text style={styles.settingsLabel}>{Platform.OS === 'web' ? 'Popups' : 'Popups & push alerts'}</Text>
                     <Switch
                       value={gameplayPrefs.turnAlerts}
                       onValueChange={value => setGameplayPreferences({ turnAlerts: value })}

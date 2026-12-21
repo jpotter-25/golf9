@@ -22,6 +22,10 @@ artifacts/
 
 .env
 .env.local
+google-services*.json
+*firebase-adminsdk*.json
+*.jks
+*.p8
 server/data/
 server/*.log
 company-site/*.log

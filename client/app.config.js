@@ -83,7 +83,7 @@ module.exports = {
     ios: {
       supportsTablet: true,
       bundleIdentifier: 'com.potterwell.ninebelow',
-      buildNumber: '7',
+      buildNumber: '8',
       usesAppleSignIn: true,
       config: { usesNonExemptEncryption: false },
       privacyManifests: {
@@ -97,7 +97,11 @@ module.exports = {
     },
     android: {
       package: 'com.potterwell.ninebelow',
-      versionCode: 63,
+      versionCode: 64,
+      // Supplied by the EAS file variable on the builder, never a sender credential.
+      ...(process.env.GOOGLE_SERVICES_JSON && !isIosBuild
+        ? { googleServicesFile: process.env.GOOGLE_SERVICES_JSON }
+        : {}),
       permissions: [],
       blockedPermissions: [
         'com.google.android.gms.permission.AD_ID',

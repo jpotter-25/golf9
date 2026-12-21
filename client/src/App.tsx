@@ -630,12 +630,16 @@ function PushNotificationRegistration() {
   useEffect(() => subscribeGameplayPreferences(setPrefs), []);
 
   useEffect(() => {
-    if (!token || !isOnline) return;
-    if (prefs.turnAlerts) {
-      void registerPushNotifications(token);
+    if (!token || !isOnline || Platform.OS === 'web') return;
+    if (!prefs.turnAlerts) {
+      void unregisterPushNotifications(token);
       return;
     }
-    void unregisterPushNotifications(token);
+    void registerPushNotifications(token);
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') void registerPushNotifications(token);
+    });
+    return () => sub.remove();
   }, [isOnline, prefs.turnAlerts, token]);
 
   return null;

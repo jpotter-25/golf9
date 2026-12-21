@@ -2,7 +2,7 @@
 // Purpose: Session-level alert, sound, and vibration controls.
 
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, Switch, Text, View } from 'react-native';
+import { Platform, StyleSheet, Switch, Text, View } from 'react-native';
 import { Bell, ChevronLeft, Eye, Gauge, Music2, Volume2, Zap, type LucideIcon } from 'lucide-react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../App';
@@ -31,8 +31,8 @@ const SettingsScreen: React.FC<Props> = ({ navigation }) => {
       <PremiumPanel tone="felt">
         <SettingRow
           Icon={Bell}
-          title="Turn Popups"
-          detail="Show the big turn and final-go-around notices."
+          title="Turn alerts"
+          detail={Platform.OS === 'web' ? 'Show turn and final-go-around notices.' : 'Show turn popups and allow game notifications. Also enable notifications in your phone settings.'}
           value={prefs.turnAlerts}
           onValueChange={value => update({ turnAlerts: value })}
         />
