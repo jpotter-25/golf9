@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
@@ -18,6 +19,17 @@ test('Potterwell contact actions open the private support form', async () => {
   assert.match(html, /data-support-source="potterwell"/);
   assert.ok((html.match(/data-support-open/g) || []).length >= 3);
   assert.doesNotMatch(html, /mailto:/);
+});
+
+test('Potterwell metadata uses the support form and matches the deployed script policy', async () => {
+  const [html, config] = await Promise.all([readSiteFile('index.html'), readSiteFile('.htaccess')]);
+  const block = html.replace(/\r\n?/g, '\n').match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+  assert.ok(block);
+  assert.equal(JSON.parse(block[1]).contactPoint.url, 'https://potterwell.com/?support=1');
+  assert.doesNotMatch(html, /app-developer@potterwell\.com/i);
+  const digest = createHash('sha256').update(block[1]).digest('base64');
+  const scripts = config.match(/Content-Security-Policy [^\n]*?script-src ([^;]+)/);
+  assert.ok(scripts?.[1].split(/\s+/).includes("'sha256-" + digest + "'"));
 });
 
 test('Potterwell contact form offers parent-company inquiry categories', async () => {
