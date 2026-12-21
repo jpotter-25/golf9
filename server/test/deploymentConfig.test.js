@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import defineProject, { partial } from '../../.railway/railway.ts';
 
-test('Railway deployment configuration prevents persistent-writer overlap and replaces fenced processes', async () => {
-  const configUrl = new URL('../../railway.json', import.meta.url);
-  const config = JSON.parse(await readFile(configUrl, 'utf8'));
+const project = await defineProject();
+const [config] = project.resources;
 
+test('Railway manages only the game, without taking ownership of variables or Postgres', () => {
+  assert.equal(partial, 'NineBelow');
+  assert.equal(project.variables.managed, false);
+  assert.deepEqual(project.resources.map(resource => resource.address), ['service.NineBelow']);
+  assert.equal(config.source.branch, 'main');
+  assert.equal(config.source.repo, 'jpotter-25/golf9');
+  assert.deepEqual(config.deploy.multiRegionConfig, { sfo: { numReplicas: 1 } });
+  assert.equal(config.networking.privateNetworkEndpoint, 'golf9');
+  assert.deepEqual(Object.keys(config.networking.customDomains), ['ninebelow.potterwell.com']);
+});
+
+test('Railway preserves the writer handoff probe, drain time and restart policy', () => {
+  assert.equal(config.deploy.startCommand, 'npm --prefix server start');
   assert.equal(config.deploy.healthcheckPath, '/health');
+  assert.equal(config.deploy.healthcheckTimeout, 300);
   assert.equal(config.deploy.overlapSeconds, 0);
-  assert.ok(config.deploy.drainingSeconds >= 2);
+  assert.equal(config.deploy.drainingSeconds, 2);
   assert.equal(config.deploy.restartPolicyType, 'ON_FAILURE');
-  assert.ok(config.deploy.restartPolicyMaxRetries >= 1);
+  assert.equal(config.deploy.restartPolicyMaxRetries, 10);
 });
 
 test('Railway builds the browser game using locked server and client dependencies', async () => {
-  const config = JSON.parse(await readFile(new URL('../../railway.json', import.meta.url), 'utf8'));
+  assert.equal(config.build.builder, 'RAILPACK');
   const rootPackage = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
   assert.equal(config.build.buildCommand, 'npm run build');
   assert.equal(rootPackage.engines.node, '22.x');

@@ -17,6 +17,8 @@ client/ios/
 client/android/
 server/game-public/
 artifacts/
+.railway/.cac-migration.json
+.railway/*plan*.json
 
 .env
 .env.local

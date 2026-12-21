@@ -11,5 +11,8 @@
   },
   "engines": {
     "node": "22.x"
+  },
+  "devDependencies": {
+    "railway": "3.26.0"
   }
 }

@@ -15,17 +15,19 @@ Railway is the first pre-alpha host.
 
 Create one Railway project with two services:
 
-- `Nine Below Server`: deployed from the GitHub repository, using `server` as the root directory.
+- `NineBelow`: deployed from GitHub main at the repository root.
 - `Postgres`: Railway managed Postgres.
 
 For the server service:
 
-- The repo includes `railway.json`, so Railway can build from the repository root.
-- Build command: `npm --prefix server install`
+- Production configuration: [Railway IaC](../.railway/railway.ts), named partial `NineBelow`.
+- Builder: RAILPACK; build command: `npm run build`
 - Start command: `npm --prefix server start`
-- Health check path: `/health`
+- Health check path: `/health` (300 s timeout). Overlap: 0 s; drain: 2 s. Restart on failure, up to 10 retries.
 
-`railway.json` sets deployment overlap to zero and allows two seconds for graceful shutdown. The `/health` deployment probe starts a five-second persistence handoff: the incoming process waits for the previous process to flush and stop, reloads the authoritative PostgreSQL state, and only then accepts state-changing HTTP requests or Socket.IO connections. `/health/ready` remains the operational readiness check. A process that ever encounters `STALE_STATE_WRITE` exits nonzero so Railway's `ON_FAILURE` policy replaces it instead of leaving a fenced instance online. Keep the server at one replica until persistence is migrated away from whole-state snapshot writes.
+Install the root development dependencies with `npm ci --include=dev` on Node 22.18+ before running deployment tests or authoring infrastructure. A Git push deploys the game, but does not apply infrastructure edits. Plan with `railway config plan --project airy-freedom --environment production` from the repository root. Check the intended account, project and environment first. Only the game service belongs to this partial. Leave variables unmanaged. Do not apply unexpected changes, deletions, or changes to Postgres, volumes, or credentials. Keep plan artifacts outside Git. Follow the [Railway IaC guide](https://docs.railway.com/infrastructure-as-code) for a reviewed, explicitly authorized apply.
+
+Keep one replica and at least two PostgreSQL connections, without transaction pooling. The deployment probe allows Railway to retire the old process. After a short delay the incoming server acquires an exclusive session lock, reloads state and commits startup changes before accepting writes or Socket.IO connections. Use `/health/ready` for operator checks. Confirm a recent durable save and one writer. A stale revision or lost writer session causes a restart. A rollback to a version without this lock requires a maintenance stop first. New uploads live in PostgreSQL; older local files need an independent copy before replacing their container.
 
 Railway can expose a service publicly from the service settings under Networking. Railway custom domains require the DNS records Railway shows, usually a CNAME plus a TXT verification record.
 
