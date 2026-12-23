@@ -205,6 +205,7 @@ import {
   mailSummaryForUser,
   markMailRead,
   normalizeMailEntries,
+  validateSystemMail,
 } from './mail.js';
 import {
   availabilityAdminView,
@@ -6143,23 +6144,29 @@ app.post('/admin/api/support/tickets/:ticketId/notes', requireAdmin(adminStore, 
   return res.json(result);
 });
 
-function adminMailRecipients(body = {}) {
-  const mode = String(body.targetType || body.mode || 'all').trim();
-  if (mode === 'all') return { recipients: activePlayerAccounts(), targetLabel: 'all' };
-  const rawTargets = String(body.targetUsers || body.target || body.userId || '')
-    .split(',')
-    .map(value => value.trim())
-    .filter(Boolean);
+function adminMailRecipients(body) {
+  const mode = body.targetType;
+  if (!['one', 'selected', 'all'].includes(mode) ||
+      ['mode', 'target', 'userId', 'targets', 'targetMode'].some(key => Object.hasOwn(body, key))) {
+    return { error: 'Choose one recipient mode and use the player list.' };
+  }
+  const targets = body.targetUsers ?? '';
+  if (typeof targets !== 'string') return { error: 'Invalid player list.' };
+  if (mode === 'all') {
+    if (targets.trim()) return { error: 'Clear the player list before a broadcast.' };
+    return { recipients: activePlayerAccounts(), targetLabel: 'all' };
+  }
+  if (body.confirmBroadcast !== undefined) return { error: 'Broadcast confirmation is only for everyone.' };
+  const rawTargets = targets.split(',').map(value => value.trim()).filter(Boolean);
   if (!rawTargets.length) return { error: 'Enter at least one recipient.' };
-  const recipients = [];
-  const missing = [];
+  if (mode === 'one' && rawTargets.length !== 1) return { error: 'Enter just one recipient.' };
+  const unique = new Map();
   for (const raw of rawTargets) {
     const user = findUserByIdentifier(raw);
-    if (!user || !visiblePlayer(user)) missing.push(raw);
-    else recipients.push(user);
+    if (!visiblePlayer(user)) return { error: `Recipient not found or archived: ${raw}` };
+    unique.set(user.userId, user);
   }
-  if (missing.length) return { error: `Recipient not found or archived: ${missing.slice(0, 3).join(', ')}` };
-  return { recipients, targetLabel: mode === 'one' ? rawTargets[0] : `${rawTargets.length} selected` };
+  return { recipients: [...unique.values()], targetLabel: mode === 'one' ? rawTargets[0] : `${unique.size} selected` };
 }
 
 app.get('/admin/api/mail', requireAdmin(adminStore, 'mail:read'), (_req, res) => res.json({
@@ -6167,31 +6174,56 @@ app.get('/admin/api/mail', requireAdmin(adminStore, 'mail:read'), (_req, res) =>
   cosmetics: liveCatalog(catalogStore).filter(item => item.enabled !== false && !item.archivedAt),
 }));
 
-app.post('/admin/api/mail', requireAdmin(adminStore, 'mail:write'), (req, res) => {
+// Keep only the latest review per admin, in memory. A restart requires a fresh review.
+const mailReviews = new Map();
+app.post('/admin/api/mail/preview', requireAdmin(adminStore, 'mail:write'), (req, res) => handleAdminMail(req, res, true));
+app.post('/admin/api/mail', requireAdmin(adminStore, 'mail:write'), (req, res) => handleAdminMail(req, res, false));
+
+function handleAdminMail(req, res, preview) {
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Reason is required.' });
-  const coinReward = Math.trunc(Number(req.body?.coins || req.body?.coinAmount || 0));
-  const cosmeticReward = String(req.body?.cosmeticId || '').trim();
-  if (coinReward > 0 && !adminHasPermission(req.admin.admin, 'economy:write')) {
-    return res.status(403).json({ error: 'Economy permission is required to attach coin rewards.' });
-  }
-  if (cosmeticReward && !adminHasPermission(req.admin.admin, 'cosmetics:write')) {
-    return res.status(403).json({ error: 'Cosmetics permission is required to attach cosmetic rewards.' });
-  }
-  if (String(req.body?.targetType || req.body?.mode || 'all') === 'all'
-    && !adminHasPermission(req.admin.admin, 'notifications:write')) {
+  const broadcast = req.body.targetType === 'all';
+  if (broadcast && !adminHasPermission(req.admin.admin, 'notifications:write')) {
     return res.status(403).json({ error: 'Notification permission is required to message every player.' });
   }
-  const recipientResult = adminMailRecipients(req.body || {});
+  if (broadcast && !preview && req.body.confirmBroadcast !== true) {
+    return res.status(400).json({ error: 'Confirm sending to every active player.' });
+  }
+  const catalog = liveCatalog(catalogStore);
+  const payload = validateSystemMail(req.body, catalog);
+  if (payload.error) return res.status(400).json({ error: payload.error });
+  if (payload.attachments.some(item => item.type === 'coins') && !adminHasPermission(req.admin.admin, 'economy:write')) {
+    return res.status(403).json({ error: 'Economy permission is required to attach coin rewards.' });
+  }
+  if (payload.attachments.some(item => item.type === 'cosmetic') && !adminHasPermission(req.admin.admin, 'cosmetics:write')) {
+    return res.status(403).json({ error: 'Cosmetics permission is required to attach cosmetic rewards.' });
+  }
+  const recipientResult = adminMailRecipients(req.body);
   if (recipientResult.error) return res.status(400).json({ error: recipientResult.error });
-  const result = createSystemMail(mailEntries, recipientResult.recipients, req.admin.admin, req.body || {}, liveCatalog(catalogStore));
+  const count = recipientResult.recipients.length;
+  if (!count) return res.status(400).json({ error: 'At least one recipient is required.' });
+  const { adminId } = req.admin.admin;
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
+    req.admin.session.token, req.body.targetType, recipientResult.recipients.map(user => user.userId).sort(), payload, reason,
+  ])).digest('hex');
+  if (preview) {
+    const reviewId = crypto.randomUUID();
+    mailReviews.set(adminId, { reviewId, fingerprint, expiresAt: Date.now() + 120_000 });
+    return res.json({ reviewId, count, broadcast, ...payload });
+  }
+  const review = mailReviews.get(adminId);
+  if (!review || review.reviewId !== req.body.reviewId || review.fingerprint !== fingerprint || review.expiresAt <= Date.now()) {
+    return res.status(409).json({ error: 'Review the current message and recipients again before sending.' });
+  }
+  mailReviews.delete(adminId);
+  const result = createSystemMail(mailEntries, recipientResult.recipients, req.admin.admin, req.body, catalog);
   if (result.error) return res.status(400).json({ error: result.error });
   let pushed = 0;
   for (const user of recipientResult.recipients) {
     if (queueConfiguredPushToUser(user.userId, 'mail', {
       keyName: 'mail',
       dedupeKey: `mail:${result.batchId}:${user.userId}`,
-      templateData: { title: req.body?.title || 'New Nine Below mail', displayName: user.displayName },
+      templateData: { title: payload.title, displayName: user.displayName },
       data: { type: 'mail', batchId: result.batchId },
     })) pushed += 1;
     io.to(`user:${user.userId}`).emit('mail:update', mailSummaryForUser(mailEntries, user.userId));
@@ -6199,13 +6231,14 @@ app.post('/admin/api/mail', requireAdmin(adminStore, 'mail:write'), (req, res) =
   writeAudit(adminStore, req, req.admin.admin, 'admin.mail.send', { batchId: result.batchId }, {
     reason,
     target: recipientResult.targetLabel,
+    broadcast,
     recipientCount: result.count,
     pushQueued: pushed,
     attachments: result.attachments,
   });
   saveStore();
   return res.status(201).json({ ...result, pushQueued: pushed, history: adminMailLog(mailEntries) });
-});
+}
 
 app.get('/admin/api/audit', requireAdmin(adminStore, 'audit:read'), (req, res) => {
   const includePii = adminHasPermission(req.admin.admin, 'audit:piiRead');
