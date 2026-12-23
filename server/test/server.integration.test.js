@@ -855,6 +855,72 @@ test('push notification tokens can register, rotate, and unregister', async () =
   }, { PUSH_TEST_MODE: '1' });
 });
 
+test('Player Mail requires a matching one-use review and an explicit broadcast decision', async () => {
+  await withServer(async baseUrl => {
+    const owner = await adminLogin(baseUrl);
+    const player = await signup(baseUrl, 'MailReviewPlayer');
+    const id = player.user.userId;
+    await json(await fetch(baseUrl + '/push/register', {
+      method: 'POST', headers: authHeaders(player.token),
+      body: JSON.stringify({ expoPushToken: 'ExponentPushToken[mail-test]', deviceId: 'mail-device', platform: 'android' }),
+    }));
+    const draft = { title: 'Test mail', message: 'Local only', reason: 'Review test' };
+    const post = (path, fields, admin = owner) => fetch(baseUrl + '/admin/api/mail' + path, {
+      method: 'POST', headers: adminHeaders(admin), body: JSON.stringify({ ...draft, ...fields }),
+    });
+    const preview = fields => post('/preview', fields).then(json);
+    const send = fields => post('', fields);
+    const all = { targetType: 'all' };
+    const one = { targetType: 'one', targetUsers: id };
+    for (const invalid of [
+      {}, { mode: 'all' }, { targetType: ' all ' }, { ...all, userId: id }, { ...all, targetUsers: id },
+      { ...all, mode: 'one' }, { targetType: 'selected', targetUsers: ' , ' }, { targetType: 'one' },
+      { ...one, targetUsers: id + ',MailReviewPlayer' }, { ...one, confirmBroadcast: true },
+      { ...one, expiresAt: 'invalid' }, { ...one, coins: -1 }, { ...one, coins: 1.2 },
+    ]) assert.equal((await post('/preview', invalid)).status, 400);
+    assert.equal((await send(one)).status, 409);
+    const first = await preview(all);
+    assert.equal(first.count, 1);
+    assert.equal(first.broadcast, true);
+    assert.equal((await send({ ...all, reviewId: first.reviewId })).status, 400);
+    assert.equal((await send({ ...all, reviewId: first.reviewId, confirmBroadcast: 'true' })).status, 400);
+    const confirmed = { ...all, reviewId: first.reviewId, confirmBroadcast: true };
+    const other = await signup(baseUrl, 'AnotherMailPlayer');
+    assert.equal((await send(confirmed)).status, 409);
+    const read = path => fetch(baseUrl + '/admin/api/' + path, { headers: adminHeaders(owner) }).then(json);
+    assert.equal((await read('mail')).history.length, 0);
+    assert.equal((await read('notifications/test-outbox')).messages.length, 0);
+    const selected = { targetType: 'selected', targetUsers: id + ', ' + player.user.displayName, coins: 2 };
+    const reviewed = await preview(selected);
+    assert.equal(reviewed.count, 1);
+    const ready = { ...selected, reviewId: reviewed.reviewId };
+    for (const change of [{ coins: 5 }, { message: 'different' }, { targetUsers: other.user.userId }, { reason: 'edited' }]) {
+      assert.equal((await send({ ...ready, ...change })).status, 409);
+    }
+    const results = await Promise.all([send(ready), send(ready)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+    const sent = await json(results.find(r => r.ok));
+    assert.equal(sent.count, 1);
+    assert.equal(sent.pushQueued, 1);
+    const updated = await preview(all);
+    assert.equal(updated.count, 2);
+    assert.equal((await json(await send({ ...confirmed, reviewId: updated.reviewId }))).count, 2);
+    assert.equal((await read('mail')).history.length, 2);
+
+    await json(await fetch(baseUrl + '/admin/api/admins', {
+      method: 'POST', headers: adminHeaders(owner),
+      body: JSON.stringify({ displayName: 'Mail Support', role: 'support', email: 'mail@example.com',
+        temporaryPassword: 'StrongPass9!', reason: 'Local support mail test' }),
+    }));
+    const support = await loginAdminCredentials(baseUrl, { displayName: 'Mail Support', password: 'StrongPass9!' });
+    assert.equal((await post('/preview', all, support)).status, 403);
+    assert.equal((await post('/preview', { ...one, coins: 1 }, support)).status, 403);
+    const targeted = await json(await post('/preview', one, support));
+    assert.equal((await send({ ...one, reviewId: targeted.reviewId })).status, 409);
+    assert.equal((await post('', { ...one, reviewId: targeted.reviewId }, support)).status, 201);
+  }, { PUSH_TEST_MODE: '1', SEED_ADMIN_ACCOUNT: '1', ADMIN_EMAIL_TEST_MODE: '1' });
+});
+
 test('admin notifications can configure templates and send custom pushes', async () => {
   await withServer(async (baseUrl) => {
     const admin = await adminLogin(baseUrl);

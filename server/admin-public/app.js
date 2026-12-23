@@ -237,7 +237,11 @@ function bindConsoleActions() {
   document.querySelector('#earlyAccessStageFilter').addEventListener('change', loadEarlyAccessSignups);
   document.querySelector('#loadTickets').addEventListener('click', loadTickets);
   document.querySelector('#loadMail').addEventListener('click', loadMail);
-  document.querySelector('#mailComposer').addEventListener('submit', sendSystemMail);
+  const mailForm = document.querySelector('#mailComposer');
+  mailForm.elements.targetMode.value = 'one';
+  updateMailAudience(mailForm);
+  mailForm.elements.targetMode.addEventListener('change', () => updateMailAudience(mailForm));
+  mailForm.addEventListener('submit', sendSystemMail);
   document.querySelector('#loadEconomy').addEventListener('click', loadEconomy);
   document.querySelector('#addWagerTable').addEventListener('click', addWagerTable);
   document.querySelector('#addClubPrestigeTier').addEventListener('click', addClubPrestigeTier);
@@ -1489,13 +1493,20 @@ function renderMailHistory() {
   }));
 }
 
-async function sendSystemMail(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
+function updateMailAudience(form) {
+  const { targetMode, targets } = form.elements;
+  const broadcast = targetMode.value === 'all';
+  targets.required = !broadcast;
+  targets.placeholder = broadcast ? 'Leave empty for everyone' :
+    targetMode.value === 'selected' ? 'Separate players with commas' : 'Player ID or display name';
+  form.querySelector('button[type=submit]').textContent = broadcast ? 'Review Broadcast to Everyone' : 'Review Mail';
+}
+
+function mailDraft(form) {
   const expiresAt = form.elements.expiresAt.value ? new Date(`${form.elements.expiresAt.value}T23:59:59`).toISOString() : null;
-  const payload = {
-    targetType: form.elements.targetMode.value === 'single' ? 'one' : form.elements.targetMode.value,
-    targetUsers: form.elements.targets.value,
+  return {
+    targetType: form.elements.targetMode.value,
+    targetUsers: form.elements.targets.value.trim(),
     title: form.elements.title.value,
     message: form.elements.message.value,
     coins: Number(form.elements.coins.value || 0),
@@ -1503,12 +1514,53 @@ async function sendSystemMail(event) {
     expiresAt,
     reason: form.elements.reason.value,
   };
-  const data = await api('/mail', { method: 'POST', body: JSON.stringify(payload) });
-  mailHistory = data.history || [];
-  form.reset();
-  renderMailComposer();
-  renderMailHistory();
-  status(`Mail sent to ${Number(data.count || 0).toLocaleString()} player${data.count === 1 ? '' : 's'}.`, 'ok');
+}
+
+async function sendSystemMail(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('button[type=submit]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const payload = mailDraft(form);
+    const broadcast = payload.targetType === 'all';
+    if (broadcast && payload.targetUsers) return alert('Clear the player list before selecting everyone.');
+    if (!broadcast && !payload.targetUsers) return alert('Enter a player ID or display name.');
+    const body = JSON.stringify(payload);
+    const review = await api('/mail/preview', { method: 'POST', body });
+    if (!review.reviewId || review.broadcast !== broadcast || !(review.count > 0) || body !== JSON.stringify(mailDraft(form))) {
+      return status('Check the current draft and review again.', 'error');
+    }
+    const audience = broadcast ? 'ALL active players' : payload.targetUsers;
+    const rewards = review.attachments.map(mailAttachmentLabel).join(', ') || 'None';
+    const summary = [
+      `Send to ${review.count.toLocaleString()} player(s)?`,
+      `Rewards per player: ${rewards}`,
+      `Total coins: ${(review.count * payload.coins).toLocaleString()}`,
+      `Expires: ${review.expiresAt ? new Date(review.expiresAt).toLocaleString() : 'Never'}`,
+      'This can trigger push notifications and cannot be recalled.',
+      `Recipients: ${audience}`, '', review.title, review.body,
+    ];
+    if (!confirm(summary.join('\n'))) return;
+    payload.reviewId = review.reviewId;
+    if (broadcast) {
+      if (!confirm(`Confirm broadcast to ALL ${review.count.toLocaleString()} active players, including any rewards?`)) return;
+      payload.confirmBroadcast = true;
+    }
+    const data = await api('/mail', { method: 'POST', body: JSON.stringify(payload) });
+    mailHistory = data.history || [];
+    if (body === JSON.stringify(mailDraft(form))) form.reset();
+    renderMailComposer();
+    renderMailHistory();
+    status(`Mail sent to ${data.count.toLocaleString()} player(s). Pushes queued: ${data.pushQueued || 0}.`, 'ok');
+  } catch (error) {
+    status(error.message, 'error');
+  } finally {
+    if (form.elements.targetMode.value === 'all') form.elements.targetMode.value = 'one';
+    updateMailAudience(form);
+    submit.disabled = false;
+  }
 }
 
 async function loadEconomy() {

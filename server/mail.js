@@ -165,27 +165,30 @@ export function claimMailForUser(entries, user, catalog, mailId, timestamp = now
   };
 }
 
-function normalizeMailPayload(body = {}) {
+export function validateSystemMail(body = {}, catalog = []) {
   const title = cleanText(body.title, MAIL_TITLE_MAX_LENGTH);
   const message = cleanBody(body.body || body.message);
   if (!title || !message) return { error: 'Title and message are required.' };
   const attachments = [];
-  const coins = Math.trunc(Number(body.coins || body.coinAmount || 0));
+  const coins = Number(body.coins ?? body.coinAmount ?? 0);
+  if (!Number.isSafeInteger(coins) || coins < 0) return { error: 'Coin rewards must be a non-negative whole number.' };
   if (coins > MAX_MAIL_COIN_REWARD) return { error: `Coin rewards cannot exceed ${MAX_MAIL_COIN_REWARD}.` };
-  if (Number.isFinite(coins) && coins > 0) attachments.push({ type: 'coins', amount: coins });
+  if (coins > 0) attachments.push({ type: 'coins', amount: coins });
   const cosmeticId = cleanText(body.cosmeticId, 80);
-  if (cosmeticId) attachments.push({ type: 'cosmetic', cosmeticId });
-  const expiresAt = body.expiresAt ? Number(new Date(body.expiresAt).getTime()) : null;
-  if (expiresAt && expiresAt <= now()) return { error: 'Expiration must be in the future.' };
+  if (cosmeticId) {
+    if (!catalog.some(item => item.id === cosmeticId && item.enabled !== false && !item.archivedAt)) {
+      return { error: `Cosmetic ${cosmeticId} is not in the live catalog.` };
+    }
+    attachments.push({ type: 'cosmetic', cosmeticId });
+  }
+  const expiresAt = body.expiresAt == null || body.expiresAt === '' ? null : new Date(body.expiresAt).getTime();
+  if (expiresAt !== null && !(expiresAt > now())) return { error: 'Expiration must be in the future.' };
   return { title, body: message, attachments, expiresAt };
 }
 
 export function createSystemMail(entries, recipients, admin, body = {}, catalog = [], timestamp = now()) {
-  const payload = normalizeMailPayload(body);
+  const payload = validateSystemMail(body, catalog);
   if (payload.error) return payload;
-  const liveIds = new Set((Array.isArray(catalog) ? catalog : []).map(item => item.id));
-  const missing = payload.attachments.find(item => item.type === 'cosmetic' && !liveIds.has(item.cosmeticId));
-  if (missing) return { error: `Cosmetic ${missing.cosmeticId} is not in the live catalog.` };
 
   const unique = new Map();
   for (const user of Array.isArray(recipients) ? recipients : []) {
