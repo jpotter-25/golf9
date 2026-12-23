@@ -14,6 +14,7 @@ import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
 import { createPostgresStore } from './postgresStore.js';
 import { createGameWebRouter } from './gameWeb.js';
+import { createPushReceipts, removeExpiredRegistration } from './pushReceipts.js';
 import {
   isPublicHostedEnvironment,
   normalizeCredentialVerifier,
@@ -300,7 +301,7 @@ if (IS_PRODUCTION && SOCIAL_AUTH_TEST_MODE_REQUESTED) {
   throw new Error('SOCIAL_AUTH_TEST_MODE cannot be enabled in hosted environments.');
 }
 const SOCIAL_AUTH_TEST_MODE = SOCIAL_AUTH_TEST_MODE_REQUESTED && !IS_PRODUCTION;
-const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/';
 const EXPO_ACCESS_TOKEN = String(process.env.EXPO_ACCESS_TOKEN || '').trim();
 const PUSH_TEST_MODE = process.env.PUSH_TEST_MODE === '1';
 const PUSH_DAILY_SCAN_MS = Math.max(60_000, Number(process.env.PUSH_DAILY_SCAN_MS || 60_000));
@@ -1545,27 +1546,32 @@ function utcDayKey(now = Date.now()) {
   return String(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
 }
 
-async function sendExpoPushMessages(messages) {
-  if (!messages.length) return [];
-  if (PUSH_TEST_MODE) {
-    pushTestOutbox.push(...messages.map(message => ({ ...message, sentAt: Date.now() })));
-    return messages.map(() => ({ status: 'ok' }));
-  }
+async function postExpoPush(path, payload) {
   const headers = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
   };
   if (EXPO_ACCESS_TOKEN) headers.Authorization = `Bearer ${EXPO_ACCESS_TOKEN}`;
-  const response = await fetch(EXPO_PUSH_URL, {
+  const response = await fetch(EXPO_PUSH_URL + path, {
     method: 'POST',
     headers,
-    body: JSON.stringify(messages),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body?.errors?.[0]?.message || body?.error || `Expo push failed: ${response.status}`);
-  return Array.isArray(body?.data) ? body.data : [];
+  if (!response.ok || !body?.data) throw new Error('Expo push request failed.');
+  return body.data;
 }
+
+const pushReceipts = createPushReceipts({
+  request: ids => postExpoPush('getReceipts', { ids }),
+  invalidate: target => {
+    if (!storeReady || !persistenceWriterReady) return;
+    const user = users.get(target.userId);
+    if (user && removeExpiredRegistration(normalizePushNotifications(user).tokens, target)) saveStore();
+  },
+});
+let nextPushReceiptCheck = 0;
 
 async function sendQueuedPush(user, payload) {
   const push = normalizePushNotifications(user);
@@ -1580,17 +1586,12 @@ async function sendQueuedPush(user, payload) {
     priority: 'high',
     channelId: 'game-alerts',
   }));
-  const tickets = await sendExpoPushMessages(messages);
-  const invalidTokens = new Set();
-  tickets.forEach((ticket, index) => {
-    if (ticket?.status === 'error' && ticket?.details?.error === 'DeviceNotRegistered') {
-      invalidTokens.add(tokens[index]?.token);
-    }
-  });
-  if (invalidTokens.size) {
-    push.tokens = push.tokens.filter(item => !invalidTokens.has(item.token));
-    saveStore();
+  if (PUSH_TEST_MODE) {
+    pushTestOutbox.push(...messages.map(message => ({ ...message, sentAt: Date.now() })));
+    return;
   }
+  const tickets = await postExpoPush('send', messages);
+  pushReceipts.track(user.userId, tokens, Array.isArray(tickets) ? tickets : []);
 }
 
 function queuePushToUser(userId, payload) {
@@ -1603,8 +1604,9 @@ function queuePushToUser(userId, payload) {
     if (push.lastKeys[keyName] === payload.dedupeKey) return false;
     push.lastKeys[keyName] = payload.dedupeKey;
   }
-  sendQueuedPush(user, payload).catch(error => {
-    console.error('Push notification failed:', error);
+  sendQueuedPush(user, payload).catch(() => {
+    pushReceipts.sendFailed();
+    console.error('Expo push request failed. Check Notifications & Support in Admin Health.');
   });
   return true;
 }
@@ -5224,12 +5226,15 @@ async function adminHealthReport({ force = false } = {}) {
   const openTickets = adminStore.supportTickets.filter(ticket => !['resolved', 'closed'].includes(ticket.status));
   const agedTickets = openTickets.filter(ticket => checkedAt - Number(ticket.createdAt || checkedAt) > 7 * 24 * 60 * 60 * 1000).length;
   const notificationEnabled = notificationConfig().enabled;
-  const operationsStatus = agedTickets > 0 ? 'warning' : 'healthy';
+  const delivery = pushReceipts.health();
+  const operationsStatus = agedTickets > 0 || delivery.warning ? 'warning' : 'healthy';
   checks.push({
     id: 'notifications-support',
     title: 'Notifications & Support',
     status: operationsStatus,
-    summary: agedTickets > 0
+    summary: delivery.warning
+      ? `Push delivery warning in the last hour: ${delivery.warning}.`
+      : agedTickets > 0
         ? `${agedTickets.toLocaleString()} support ticket(s) have been open for more than seven days.`
         : 'Notification configuration and the support queue have no active warnings.',
     checkedAt,
@@ -5238,12 +5243,20 @@ async function adminHealthReport({ force = false } = {}) {
       healthMetric('Open tickets', openTickets.length),
       healthMetric('Older than 7 days', agedTickets),
       healthMetric('Test pushes queued', pushTestOutbox.length),
+      healthMetric('Pending receipts', delivery.pending),
+      healthMetric('Provider accepted', delivery.accepted),
+      healthMetric('Rejected', delivery.rejected),
+      healthMetric('Unregistered devices', delivery.unregistered),
     ],
     details: [
       PUSH_TEST_MODE ? 'Push messages are being captured by the test outbox.' : EXPO_ACCESS_TOKEN ? 'Expo enhanced push security is configured.' : 'Expo push delivery is using the standard endpoint without enhanced access-token enforcement.',
+      'Receipt counts are since server startup. Checks begin after 15 minutes. Provider acceptance does not prove the phone displayed a notification.',
       'Support requester details remain protected by admin permissions and are not included here.',
     ],
-    guidance: operationsStatus === 'healthy' ? [] : ['Open Notifications to review push configuration or Support to triage the oldest tickets.'],
+    guidance: [
+      ...(delivery.warning ? ['Check Expo push status and verify the Android FCM and iOS APNs credentials for this project.'] : []),
+      ...(agedTickets ? ['Open Support to triage the oldest tickets.'] : []),
+    ],
   });
 
   const publicHttps = PUBLIC_API_URL.startsWith('https://');
@@ -6722,6 +6735,10 @@ app.post('/admin/api/notifications/send', requireAdmin(adminStore, 'notification
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Audit reason is required.' });
   const targetInput = cleanPushText(req.body?.targetUserId || req.body?.target || '', 80);
+  const broadcast = req.body?.confirmBroadcast === true;
+  if (broadcast === Boolean(targetInput)) {
+    return res.status(400).json({ error: 'Choose one player or explicitly confirm a broadcast, not both.' });
+  }
   const target = targetInput ? findUserByIdentifier(targetInput) : null;
   if (targetInput && !target) return res.status(404).json({ error: 'Target user not found.' });
   const result = queueAdminCustomPush({
@@ -6735,6 +6752,7 @@ app.post('/admin/api/notifications/send', requireAdmin(adminStore, 'notification
   if (result.error) return res.status(400).json({ error: result.error });
   writeAudit(adminStore, req, req.admin.admin, 'admin.notifications.custom.send', { userId: target?.userId || null }, {
     reason,
+    broadcast,
     title: cleanPushText(req.body?.title, 80),
     targetedUsers: result.targetedUsers,
     queued: result.queued,
@@ -8865,6 +8883,10 @@ const maintenanceTimer = setInterval(async () => {
   }
   rankedSeason = normalizeRankedSeason(rankedSeason, now, rankedConfig());
   tryMatchRankedQueue(now);
+  if (!PUSH_TEST_MODE && now >= nextPushReceiptCheck) {
+    nextPushReceiptCheck = now + 60_000;
+    void pushReceipts.poll().catch(() => console.error('Push receipt processing failed.'));
+  }
   if (now - lastDailyPushScanAt >= PUSH_DAILY_SCAN_MS) {
     lastDailyPushScanAt = now;
     queueDailyBonusPushes(now);

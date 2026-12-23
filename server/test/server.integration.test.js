@@ -891,6 +891,15 @@ test('admin notifications can configure templates and send custom pushes', async
     }));
     assert.equal(saved.config.types.turn.title, 'Nine Below turn');
 
+    const send = audience => fetch(`${baseUrl}/admin/api/notifications/send`, {
+      method: 'POST', headers: adminHeaders(admin),
+      body: JSON.stringify({ title: 'Audience test', body: 'Test only', reason: 'Check targeting', ...audience }),
+    });
+    for (const audience of [{}, { target: '  ' }, { confirmBroadcast: 'true' }, { target: player.user.userId, confirmBroadcast: true }]) {
+      assert.equal((await send(audience)).status, 400);
+    }
+    assert.equal((await send({ target: 'unknown-player' })).status, 404);
+
     const sent = await json(await fetch(`${baseUrl}/admin/api/notifications/send`, {
       method: 'POST',
       headers: adminHeaders(admin),
@@ -906,10 +915,13 @@ test('admin notifications can configure templates and send custom pushes', async
 
     const outbox = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
     assert.ok(outbox.messages.some(message => message.title === 'Test broadcast' && message.to === 'ExponentPushToken[custom-token-one]'));
+    assert.equal(outbox.messages.length, 1);
+    const broadcast = await json(await send({ confirmBroadcast: true }));
+    assert.equal(broadcast.queued, 1);
   }, { PUSH_TEST_MODE: '1', SEED_ADMIN_ACCOUNT: '1' });
 });
 
-test('turn push waits until the active player backgrounds or disconnects', async () => {
+test('turn push waits for background, targets the next player once and respects opt-out', async () => {
   await withServer(async (baseUrl) => {
     const admin = await adminLogin(baseUrl);
     const one = await signup(baseUrl, `TurnPushOne${Date.now()}`);
@@ -923,7 +935,7 @@ test('turn push waits until the active player backgrounds or disconnects', async
     await json(await fetch(`${baseUrl}/push/register`, {
       method: 'POST',
       headers: authHeaders(two.token),
-      body: JSON.stringify({ expoPushToken: 'ExponentPushToken[turn-token-two]', deviceId: 'turn-two', platform: 'android' }),
+      body: JSON.stringify({ expoPushToken: 'ExponentPushToken[turn-token-two]', deviceId: 'turn-two', platform: 'ios' }),
     }));
 
     const created = await json(await fetch(`${baseUrl}/rooms`, {
@@ -963,8 +975,53 @@ test('turn push waits until the active player backgrounds or disconnects', async
       outbox = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
       const turnMessages = outbox.messages.filter(message => message.data?.type === 'turn');
       assert.equal(turnMessages.length, 1);
+      assert.equal(turnMessages[0].channelId, 'game-alerts');
       assert.equal(turnMessages[0].data.roomCode, code);
       assert.equal(turnMessages[0].data.displayName, game.players[game.currentPlayerIndex].name);
+
+      const waitingSocket = activeSocket === socketOne ? socketTwo : socketOne;
+      const targetFor = socket => socket === socketOne
+        ? 'ExponentPushToken[turn-token-one]'
+        : 'ExponentPushToken[turn-token-two]';
+      const presence = async (socket, foreground) => {
+        assert.deepEqual(await emitAck(socket, 'presence:state', { code, foreground }), { ok: true });
+      };
+      const finishTurn = async (socket, id) => {
+        // Both players flipped (0, 0) during Peek, so a direct swap is legal.
+        for (const type of ['draw', 'replace']) {
+          const payload = type === 'draw' ? {} : { r: 0, c: 0 };
+          const action = { code, actionId: id + '-' + type, type, payload };
+          assert.equal((await emitAck(socket, 'game:intent', action)).ok, true);
+        }
+      };
+      const turnTargets = async () => {
+        const result = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
+        return result.messages.filter(message => message.data?.type === 'turn').map(message => message.to);
+      };
+
+      // Lock the waiting phone before handoff. Repeated presence events must not duplicate an alert.
+      await presence(activeSocket, false);
+      await presence(activeSocket, true);
+      await presence(waitingSocket, false);
+      assert.deepEqual(await turnTargets(), [targetFor(activeSocket)]);
+      await finishTurn(activeSocket, 'handoff');
+      const expected = [targetFor(activeSocket), targetFor(waitingSocket)];
+      assert.deepEqual(await turnTargets(), expected);
+      await presence(waitingSocket, false);
+      assert.deepEqual(await turnTargets(), expected);
+
+      // A cold restart with alerts disabled removes by installation ID, without a cached push token.
+      const firstPlayer = activeSocket === socketOne ? one : two;
+      const removed = await json(await fetch(`${baseUrl}/push/unregister`, {
+        method: 'POST',
+        headers: authHeaders(firstPlayer.token),
+        body: JSON.stringify({ deviceId: activeSocket === socketOne ? 'turn-one' : 'turn-two' }),
+      }));
+      assert.equal(removed.pushTokenCount, 0);
+      await presence(waitingSocket, true);
+      await presence(activeSocket, false);
+      await finishTurn(waitingSocket, 'opt-out');
+      assert.deepEqual(await turnTargets(), expected);
     } finally {
       socketOne.disconnect();
       socketTwo.disconnect();
