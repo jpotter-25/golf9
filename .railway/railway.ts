@@ -5,7 +5,7 @@ import { defineRailway, github, project, service } from "railway/iac";
 export const partial = "NineBelow";
 export default defineRailway(() => {
   const NineBelow = service("NineBelow", {
-    source: github("jpotter-25/golf9", { branch: "main", checkSuites: false }),
+    source: github("jpotter-25/golf9", { branch: "main", checkSuites: true }),
     build: { buildCommand: "npm run build", buildEnvironment: "V3", builder: "RAILPACK" },
     start: "npm --prefix server start",
     healthcheck: "/health",

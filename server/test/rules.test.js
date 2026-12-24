@@ -310,10 +310,12 @@ test('discardDrawn leaves the final hidden card face-down and keeps the round li
   ]);
   state = startTurns(state);
   state.currentPlayerIndex = 0;
-  for (const row of state.players[0].grid) {
-    for (const cell of row) cell.faceUp = true;
-  }
-  state.players[0].grid[2][2] = card('8', { faceUp: false });
+  // A random face-up column can clear and legitimately award another turn.
+  state.players[0].grid = [
+    [card('A'), card('2'), card('3')],
+    [card('5'), card('6'), card('7')],
+    [card('9'), card('K'), card('8', { faceUp: false })],
+  ];
 
   const result = discardDrawn(state, 0, card('4'));
   assert.equal(result.error, undefined);
