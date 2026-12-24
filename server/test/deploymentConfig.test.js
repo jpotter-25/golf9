@@ -6,10 +6,17 @@ import defineProject, { partial } from '../../.railway/railway.ts';
 const project = await defineProject();
 const [config] = project.resources;
 
-test('Railway manages only the game, without taking ownership of variables or Postgres', () => {
+test('Railway manages only the game and its journal, without owning variables or Postgres', () => {
   assert.equal(partial, 'NineBelow');
   assert.equal(project.variables.managed, false);
-  assert.deepEqual(project.resources.map(resource => resource.address), ['service.NineBelow']);
+  assert.deepEqual(project.resources.map(resource => resource.address), ['service.NineBelow', 'volume.ninebelow-privacy-journal']);
+  assert.deepEqual(config.volumeAttachments, {
+    'ninebelow-privacy-journal': {
+      volume: project.resources[1].address,
+      mountPath: '/ninebelow-journal',
+      volumeConfig: { region: 'sfo', sizeMB: 1024 },
+    },
+  });
   assert.equal(config.source.branch, 'main');
   assert.equal(config.source.repo, 'jpotter-25/golf9');
   assert.equal(config.source.checkSuites, true);

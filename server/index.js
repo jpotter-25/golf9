@@ -2,6 +2,8 @@
 // Purpose: Authoritative Nine Below API + Socket.IO server for auth, rooms, and online game state.
 
 import crypto from 'crypto';
+import { mountedJournal, createWithdrawalJournal } from './withdrawalJournal.js';
+import { retentionReport } from './retentionReport.js';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -727,6 +729,41 @@ let storeMigrationPending = false;
 let earlyAccessDeliveryRunning = false;
 let lastEarlyAccessDeliveryAt = 0;
 let lastEarlyAccessRetentionAt = 0;
+const withdrawalJournal = process.env.RAILWAY_SERVICE_ID ? mountedJournal() : createWithdrawalJournal();
+let privacySummary = null;
+let nextJournalCheck = 0;
+let nextPrivacyReport = 0;
+let firstSaveAt = null;
+let verifiedSave = false;
+
+function observePrivacy(now) {
+  if (now >= nextJournalCheck) {
+    withdrawalJournal.maintain();
+    nextJournalCheck = now + (withdrawalJournal.status() === 'Review required' ? 60_000 : 3_600_000);
+  }
+  if (now >= nextPrivacyReport) {
+    try {
+      privacySummary = retentionReport({
+        admin: adminStore, early: earlyAccessStore, users, clubs, results, mail: mailEntries,
+        season: rankedSeason, seasons: competitiveStore.seasons,
+        transactions: providerTransactions, deletionRequests: accountDeletionRequests, events: operationalHealthEvents,
+      }, now);
+    } catch {
+      privacySummary = { mode: 'blocked' };
+    }
+    nextPrivacyReport = now + 86_400_000;
+    console.log('[privacy] ' + JSON.stringify({ ...privacySummary, journal: withdrawalJournal.status(),
+      continuity: withdrawalJournal.continuity() }));
+  }
+  if (!verifiedSave && postgresStore) {
+    const status = postgresStore.runtimeStatus();
+    firstSaveAt ??= status.lastSuccessfulSaveAt;
+    if (firstSaveAt && status.lastSuccessfulSaveAt > firstSaveAt && !status.lastSaveErrorCode) {
+      verifiedSave = true;
+      console.log('[persistence] successive queued saves verified.');
+    }
+  }
+}
 
 function handleFatalPersistenceSaveError(error) {
   if (fatalPersistenceExitScheduled || !['STALE_STATE_WRITE', 'WRITER_SESSION_LOST'].includes(error?.code)) return;
@@ -2146,6 +2183,7 @@ async function deletePlayerAccount(user, req, source = 'authenticated') {
     if (accountDeletionRequests[index]?.userId === userId) accountDeletionRequests.splice(index, 1);
   }
 
+  withdrawalJournal.record('player', userId, Date.now());
   users.delete(userId);
   for (const record of providerTransactions) {
     if (record.userId === userId) { record.status = 'consumed'; delete record.profileEncrypted; }
@@ -5142,6 +5180,23 @@ async function adminHealthReport({ force = false } = {}) {
   });
 
   const emailConfig = adminEmailConfigStatus();
+  if (IS_PRODUCTION || withdrawalJournal.status() !== 'Not configured') {
+    const ready = withdrawalJournal.status() === 'Backup hold' && privacySummary?.mode === 'report';
+    checks.push({
+      id: 'privacy',
+      title: 'Deletion journal & retention',
+      status: ready ? 'healthy' : 'warning',
+      summary: ready ? 'Journal verified. Historical cleanup and journal expiry are off.' : 'Journal or report needs review.',
+      checkedAt,
+      metrics: [
+        healthMetric('Journal', withdrawalJournal.status()),
+        healthMetric('Retention', privacySummary?.mode || 'Pending'),
+        healthMetric('Due items', String(privacySummary?.eligible ?? 'Pending')),
+      ],
+      details: Object.entries(privacySummary?.changes || {}).map(([kind, count]) => kind + ': ' + count),
+      guidance: ready ? [] : ['Verify the independent volume, key continuity and retention holds before any restore.'],
+    });
+  }
   const emailStatus = smtp.ok ? (smtp.mode === 'test' && IS_PRODUCTION ? 'warning' : 'healthy') : (IS_PRODUCTION ? 'critical' : 'warning');
   checks.push({
     id: 'email',
@@ -6850,6 +6905,7 @@ app.post('/admin/api/early-access/signups/:signupId/erase', requireAdmin(adminSt
   if (!reason) return res.status(400).json({ error: 'Audit reason is required.' });
   const result = eraseEarlyAccessSignup(earlyAccessStore, req.params.signupId, { env: process.env });
   if (result.error) return res.status(404).json({ error: result.error });
+  withdrawalJournal.record('signup', req.params.signupId, Date.now());
   const linkedTicketsErased = eraseLinkedEarlyAccessFeedback([req.params.signupId]);
   writeAudit(adminStore, req, req.admin.admin, 'admin.early_access.signup.erase', { signupId: req.params.signupId }, { reason, linkedTicketsErased });
   saveStore();
@@ -7113,6 +7169,7 @@ app.get('/early-access/unsubscribe', (req, res) => {
 
 app.post('/early-access/unsubscribe', earlyAccessRateLimit, async (req, res) => {
   const result = unsubscribeEarlyAccess(earlyAccessStore, req.body?.token || req.query.token, { env: process.env });
+  if (result.signup) withdrawalJournal.record('withdrawal', result.signup.signupId, result.signup.unsubscribedAt);
   if (result.signup) writeAudit(adminStore, req, null, 'early_access.consent.unsubscribed', { signupId: result.signup.signupId });
   saveStore();
   if (postgresStore && result.signup) await postgresStore.saveEarlyAccessSignup(result.signup);
@@ -8902,8 +8959,9 @@ io.on('connection', (socket) => {
 });
 
 const maintenanceTimer = setInterval(async () => {
-  if (!storeReady) return;
+  if (!storeReady || !persistenceWriterReady) return;
   const now = Date.now();
+  observePrivacy(now);
   const scheduleResult = processAvailabilitySchedules(availabilityStore, { now });
   if (scheduleResult.changes.length) {
     const latestRevision = scheduleResult.changes.at(-1)?.revision || null;
@@ -8927,6 +8985,9 @@ const maintenanceTimer = setInterval(async () => {
   if (now - lastEarlyAccessRetentionAt >= 24 * 60 * 60 * 1000) {
     lastEarlyAccessRetentionAt = now;
     const retention = applyEarlyAccessRetention(earlyAccessStore, { now, env: process.env });
+    for (const id of [...retention.erasedSignupIds, ...retention.removedSignupIds]) {
+      withdrawalJournal.record('signup', id, now);
+    }
     const linkedTicketsErased = eraseLinkedEarlyAccessFeedback([
       ...retention.erasedSignupIds,
       ...retention.removedSignupIds,

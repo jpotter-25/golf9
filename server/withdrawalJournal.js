@@ -1,0 +1,153 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { persistentCredentialVerifier } from './securityTokens.js';
+
+const filename = /^withdrawals-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const kinds = new Set(['player', 'withdrawal', 'signup']);
+const dayOf = at => new Date(at).toISOString().slice(0, 10);
+export function recoveryReference(kind, id, env) {
+  if (!kinds.has(kind) || !id) throw new Error('Invalid recovery subject');
+  return persistentCredentialVerifier(id, 'restore-' + kind, env);
+}
+
+// Separate from the writer's database. Never silently create a missing
+// mount or follow a symlink. The operator provisions a private directory
+// and an empty .ninebelow-journal-v1 marker outside the snapshot set.
+export function createWithdrawalJournal(env = process.env, prepare = null) {
+  const dir = env.PRIVACY_JOURNAL_DIR;
+  const enabled = !!dir;
+  let failed = false;
+  let verified = false;
+  let continuity = 'unverified';
+  let canInitialize = !prepare;
+  let prepared = false;
+  const pending = new Map();
+  function check() {
+    if (prepare && !prepared) {
+      canInitialize = prepare();
+      prepared = true;
+    }
+    if (!path.isAbsolute(dir) || !fs.lstatSync(dir).isDirectory()) throw new Error('Independent journal unavailable');
+    const marker = fs.lstatSync(path.join(dir, '.ninebelow-journal-v1'));
+    if (!marker.isFile() || marker.size !== 0 || marker.nlink !== 1) {
+      throw new Error('Independent journal unavailable');
+    }
+  }
+  function witness(initialize = false) {
+    check();
+    const file = path.join(dir, '.ninebelow-witness-v1');
+    const keyCheck = persistentCredentialVerifier('journal-key-check', 'restore-witness', env);
+    if (initialize && canInitialize && !fs.existsSync(file) && !fs.readdirSync(dir).some(name => filename.test(name))) {
+      fs.writeFileSync(file, keyCheck, { flag: 'wx', mode: 0o600, flush: true });
+      continuity = 'initialized';
+    }
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== keyCheck.length || fs.readFileSync(file, 'utf8') !== keyCheck) {
+      throw new Error('Journal verification failed');
+    }
+    canInitialize = false;
+    if (continuity === 'unverified') continuity = 'reopened';
+  }
+  function files() {
+    check();
+    return fs.readdirSync(dir).filter(name => filename.test(name)).map(name => {
+      const file = path.join(dir, name);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.nlink !== 1 || !stat.size) throw new Error('Invalid journal entry');
+      return { file, day: filename.exec(name)[1] };
+    });
+  }
+  function flush() {
+    if (!enabled) return;
+    try {
+      witness(true);
+      for (const [key, event] of pending) {
+        const file = path.join(dir, 'withdrawals-' + dayOf(event.at) + '.jsonl');
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Invalid journal entry');
+        fs.appendFileSync(file, JSON.stringify(event) + '\n', { mode: 0o600, flush: true });
+        pending.delete(key);
+      }
+    } catch {
+      failed = true; // Never block a user's deletion or opt-out on secondary storage.
+    }
+  }
+  function record(kind, id, at) {
+    if (!enabled) return;
+    let ref;
+    try { ref = recoveryReference(kind, id, env); }
+    catch { failed = true; return; }
+    pending.set(ref, { kind, ref, at });
+    flush();
+  }
+  function maintain() {
+    if (!enabled) return;
+    failed = false;
+    verified = false;
+    flush();
+    if (failed) return;
+    try {
+      read(); // Verify the full journal; never expire evidence in this release.
+      // Being able to read yesterday's witness does not prove that today's
+      // mount accepts new files (read-only remount, permissions, quota).
+      const nonce = randomUUID();
+      const probe = path.join(dir, '.ninebelow-probe-' + nonce);
+      fs.writeFileSync(probe, nonce, { flag: 'wx', mode: 0o600, flush: true });
+      try {
+        if (fs.readFileSync(probe, 'utf8') !== nonce) throw new Error('Journal write check failed');
+      } finally {
+        fs.unlinkSync(probe);
+      }
+      verified = true;
+    } catch { failed = true; }
+  }
+  function status() {
+    if (!enabled) return 'Not configured';
+    if (failed) return 'Review required';
+    if (!verified) return 'Pending';
+    return 'Backup hold'; // No journal expiry in the report-only release.
+  }
+  function read(comparisonEnv = env) {
+    if (!enabled || failed) throw new Error('Journal unavailable');
+    witness();
+    if (persistentCredentialVerifier('journal-key-check', 'restore-witness', comparisonEnv)
+        !== persistentCredentialVerifier('journal-key-check', 'restore-witness', env)) {
+      throw new Error('Restore key mismatch');
+    }
+    const rows = [];
+    for (const { file, day } of files()) {
+      const contents = fs.readFileSync(file, 'utf8');
+      if (!contents.endsWith('\n')) throw new Error('Truncated journal entry');
+      for (const line of contents.slice(0, -1).split('\n')) {
+        const row = JSON.parse(line);
+        if (!kinds.has(row.kind) || !/^v1:[\w-]{43}$/.test(row.ref)
+            || !Number.isSafeInteger(row.at) || dayOf(row.at) !== day) throw new Error('Invalid journal entry');
+        rows.push({ kind: row.kind, ref: row.ref, at: row.at });
+      }
+    }
+    return rows;
+  }
+  return { record, maintain, status, read, continuity: () => continuity };
+}
+
+// Only bootstrap on a real Railway volume, never in an image layer. A prior
+// records directory must have both its marker and keyed witness intact.
+export const journalMount = '/ninebelow-journal';
+export function mountedJournal(env = process.env) {
+  const dir = path.join(journalMount, 'records');
+  return createWithdrawalJournal({ ...env, PRIVACY_JOURNAL_DIR: dir }, () => {
+    if (env.RAILWAY_VOLUME_MOUNT_PATH !== journalMount || !env.RAILWAY_VOLUME_NAME
+      || !fs.lstatSync(journalMount).isDirectory()
+      || !fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').some(line => line.split(' ')[4] === journalMount)) {
+      throw new Error('Expected journal volume not mounted');
+    }
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })) return false;
+    if (fs.readdirSync(journalMount).some(name => name !== 'lost+found')) {
+      throw new Error('Unrecognized journal volume');
+    }
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, '.ninebelow-journal-v1'), '', { flag: 'wx', mode: 0o600, flush: true });
+    return true;
+  });
+}
