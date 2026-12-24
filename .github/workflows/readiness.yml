@@ -1,9 +1,12 @@
 name: Nine Below production readiness
+run-name: "${{ github.event_name == 'schedule' && 'Scheduled' || 'Manual' }} readiness · ${{ github.ref_name }}"
 
 # Deliberately independent of the app host. No deployment or player credentials.
 on:
   schedule:
-    - cron: '3-58/5 * * * *'
+    # One explicit five-minute cadence, off the top of the hour. Actions may
+    # delay or drop schedule events; keep the external uptime check independent.
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
   workflow_dispatch:
 
 permissions:
