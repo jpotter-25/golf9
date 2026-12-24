@@ -12,6 +12,7 @@ test('Railway manages only the game, without taking ownership of variables or Po
   assert.deepEqual(project.resources.map(resource => resource.address), ['service.NineBelow']);
   assert.equal(config.source.branch, 'main');
   assert.equal(config.source.repo, 'jpotter-25/golf9');
+  assert.equal(config.source.checkSuites, true);
   assert.deepEqual(config.deploy.multiRegionConfig, { sfo: { numReplicas: 1 } });
   assert.equal(config.networking.privateNetworkEndpoint, 'golf9');
   assert.deepEqual(Object.keys(config.networking.customDomains), ['ninebelow.potterwell.com']);

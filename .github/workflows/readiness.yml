@@ -1,0 +1,28 @@
+name: Nine Below production readiness
+
+# Deliberately independent of the app host. No deployment or player credentials.
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-readiness
+  cancel-in-progress: false
+
+jobs:
+  readiness:
+    if: github.repository == 'jpotter-25/golf9' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/check-readiness.cjs
+          sparse-checkout-cone-mode: false
+      - name: Check public readiness and confirm failures after 30 seconds
+        run: node scripts/check-readiness.cjs

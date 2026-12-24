@@ -10,6 +10,7 @@
     "web": "expo start --web",
     "verify-deps": "expo install --check",
     "eas-build-post-install": "npm run verify-deps && npm run test:native-codegen && npm run test:social-auth && npm run test:header && npm run test:ranked && npm run test:table",
+    "test": "node --test \"test/*.test.cjs\"",
     "lint": "eslint . --ext .ts,.tsx --max-warnings=0",
     "typecheck": "tsc --noEmit",
     "test:browser": "node --test test/browserAlert.test.cjs",
