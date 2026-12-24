@@ -153,13 +153,15 @@ export function retentionReport(state, at, env = process.env) {
   const audit = admin.adminAudit || [];
   let prefix = 0;
   let previous = admin.auditAnchor || '';
+  const seen = new Set([previous]);
   for (const [index, row] of audit.entries()) {
-    if (!row.auditId || !row.entryHash || row.previousHash !== previous
+    if (!row.auditId || !row.entryHash || seen.has(row.entryHash) || row.previousHash !== previous
       || !valid(row.createdAt) || (index && row.createdAt < audit[index - 1].createdAt)) {
       count('auditChain');
       prefix = 0;
       break;
     }
+    seen.add(row.entryHash);
     previous = row.entryHash;
     if (index === prefix && annual(row.createdAt) && !held('audit', row.auditId)) prefix++;
   }
