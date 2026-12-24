@@ -26,6 +26,38 @@ const COLLECTION_TABLES = [
   ['early_access_deliveries', 'delivery_id'],
 ];
 const META_KEYS = ['rankedSeason', 'competitiveConfig', 'economyConfig', 'notificationConfig', 'availabilityConfig', 'afkConfig', 'forfeitConfig', 'releasePolicy', 'earlyAccessConfig'];
+// SQL heap order is not chain order (and timestamps can tie). Follow unique
+// links. Never rewrite history, invent a missing parent or drop a legacy branch.
+function orderedAudit(rows, anchor) {
+  const next = new Map();
+  const parents = new Set(rows.map(row => row.previousHash));
+  function preserveHistory() {
+    // Keep every row and the review warning. Append only to a terminal
+    // entry, not a random last SQL row that might already have a child.
+    // Timestamp ties resolve identically after a restart.
+    const ordered = [...rows].sort((a, b) =>
+      (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0)
+      || String(a.auditId).localeCompare(String(b.auditId), 'en'));
+    const tail = ordered.findLastIndex(row => row.entryHash && !parents.has(row.entryHash));
+    if (tail >= 0) ordered.push(...ordered.splice(tail, 1));
+    return ordered;
+  }
+  const seen = new Set([anchor || '']);
+  for (const row of rows) {
+    if (!row.entryHash || seen.has(row.entryHash) || next.has(row.previousHash)) return preserveHistory();
+    seen.add(row.entryHash);
+    next.set(row.previousHash, row);
+  }
+  const ordered = [];
+  let key = anchor || '';
+  while (next.has(key)) {
+    const row = next.get(key);
+    ordered.push(row);
+    next.delete(key);
+    key = row.entryHash;
+  }
+  return next.size ? preserveHistory() : ordered;
+}
 const DATABASE_URL_TLS_PARAMETERS = ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert'];
 const RAILWAY_PRIVATE_HOST_SUFFIX = '.railway.internal';
 
@@ -397,7 +429,7 @@ export class PostgresStore {
       else if (table === 'catalog_draft') state.catalog.draft = values;
       else if (table === 'catalog_versions') state.catalog.versions = values;
       else if (table === 'admin_sessions') state.adminSessions = values;
-      else if (table === 'admin_audit') state.adminAudit = values;
+      else if (table === 'admin_audit') state.adminAudit = orderedAudit(values);
       else if (table === 'admin_recovery_requests') state.adminRecoveryRequests = values;
       else if (table === 'account_deletion_requests') state.accountDeletionRequests = values;
       else if (table === 'provider_transactions') state.providerTransactions = values;

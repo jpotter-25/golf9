@@ -2,6 +2,38 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createDatabaseSslConfig, PostgresStore } from '../postgresStore.js';
+import { writeAudit } from '../admin.js';
+import { retentionReport } from '../retentionReport.js';
+
+test('a legacy fork keeps all rows, extends a stable leaf and blocks disposal after restart', async () => {
+  const row = (auditId, previousHash, createdAt) => ({ auditId, entryHash: auditId, previousHash, createdAt });
+  const root = row('root', '', 1);
+  const left = row('left', 'root', 2);
+  const right = row('right', 'root', 2);
+  const load = async values => {
+    const store = new PostgresStore({
+      query: async sql => ({ rows: sql.includes('FROM golf9_admin_audit') ? values.map(data => ({ data })) : [] }),
+    });
+    store.migrate = async () => {};
+    return store.load();
+  };
+  const first = await load([left, right, root]);
+  const second = await load([right, root, left]);
+  assert.deepEqual(first.adminAudit, second.adminAudit);
+  assert.deepEqual(first.adminAudit, [root, left, right]);
+  const last = first.adminAudit.at(-1);
+  writeAudit(first, { headers: {} }, null, 'fixture');
+  const added = first.adminAudit.at(-1);
+  assert.equal(added.previousHash, last.entryHash);
+  const reopened = await load([added, left, right, root]);
+  assert.equal(reopened.adminAudit.at(-1).entryHash, added.entryHash);
+  const state = { admin: reopened, early: {}, users: new Map(), clubs: new Map(), results: [] };
+  const report = retentionReport(state, Date.now() + 400 * 86400000, {});
+  assert.equal(report.review.auditChain, 1);
+  assert.equal(report.changes.audit, undefined);
+  assert.deepEqual(reopened.adminAudit, [root, left, right, added]);
+  assert.deepEqual((await load([left, root])).adminAudit, [root, left]);
+});
 
 test('writer holds the same session through full transactions and discards it only after draining', async () => {
   const log = [];
