@@ -1506,6 +1506,8 @@ function normalizePushNotifications(user) {
     seen.add(token);
     tokens.push({
       token,
+      ...(typeof raw?.registrationOwner === 'string' && raw.registrationOwner
+        ? { registrationOwner: raw.registrationOwner } : {}),
       deviceId: String(raw?.deviceId || '').trim(),
       platform: normalizePushPlatform(raw?.platform),
       createdAt: Number(raw?.createdAt || Date.now()) || Date.now(),
@@ -1527,7 +1529,7 @@ function normalizePushNotifications(user) {
   return user.pushNotifications;
 }
 
-function upsertPushToken(user, body = {}) {
+function upsertPushToken(user, session, body = {}) {
   const token = normalizePushTokenValue(body.expoPushToken || body.pushToken || body.token);
   if (!token) return { error: 'Invalid Expo push token.' };
   const now = Date.now();
@@ -1536,8 +1538,11 @@ function upsertPushToken(user, body = {}) {
   const push = normalizePushNotifications(user);
   const existing = push.tokens.find(item => item.token === token);
   push.tokens = push.tokens.filter(item => item.token !== token && (!deviceId || item.deviceId !== deviceId));
+  // A private, non-credential reference. Never store a login token in a push record.
+  session.registrationOwner ||= crypto.randomUUID();
   push.tokens.unshift({
     token,
+    registrationOwner: session.registrationOwner,
     deviceId,
     platform,
     createdAt: existing?.createdAt || now,
@@ -7415,6 +7420,13 @@ app.post('/auth/social/link', requireAuth, socialAuthRateLimit, providerRoute(as
 }));
 
 app.post('/auth/logout', requireAuth, (req, res) => {
+  // The separate /push/unregister may not arrive. A newer sign-in can already
+  // own the same installation, so never clear by device or user alone here.
+  const owner = req.auth.session.registrationOwner;
+  if (owner) {
+    const push = normalizePushNotifications(req.auth.user);
+    push.tokens = push.tokens.filter(item => item.registrationOwner !== owner);
+  }
   sessions.delete(req.auth.session.token);
   saveStore();
   return res.json({ ok: true });
@@ -7529,7 +7541,7 @@ app.post('/mail/feedback', requireAuth, authenticatedSupportRateLimit, (req, res
 });
 
 app.post('/push/register', requireAuth, (req, res) => {
-  const result = upsertPushToken(req.auth.user, req.body || {});
+  const result = upsertPushToken(req.auth.user, req.auth.session, req.body || {});
   if (result.error) return res.status(400).json({ error: result.error });
   for (const user of users.values()) {
     if (user.userId === req.auth.user.userId) continue;

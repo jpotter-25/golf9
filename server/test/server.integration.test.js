@@ -949,6 +949,36 @@ test('production refuses to start without durable database storage', async () =>
   }
 });
 
+test('logout drops only its own push registrations even if the prior removal never arrived', async () => {
+  await withServer(async baseUrl => {
+    const first = await signup(baseUrl, 'AlertOwner');
+    async function signInAgain() {
+      return json(await fetch(baseUrl + '/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: first.user.displayName, password: 'StrongPass9!' }),
+      }));
+    }
+    const other = await signInAgain();
+    const renewed = await signInAgain();
+    const post = async (user, route, body = {}) => json(await fetch(baseUrl + route, {
+      method: 'POST', headers: authHeaders(user.token), body: JSON.stringify(body),
+    }));
+    const register = (user, deviceId) => post(user, '/push/register', {
+      deviceId, expoPushToken: 'ExponentPushToken[local-' + deviceId + ']', platform: 'android',
+    });
+    assert.equal((await register(first, 'phone')).pushTokenCount, 1);
+    assert.equal((await register(other, 'tablet')).pushTokenCount, 2);
+    await post(first, '/auth/logout');
+    assert.equal((await post(other, '/push/unregister', { deviceId: 'absent' })).pushTokenCount, 1);
+    assert.equal((await register(other, 'tablet')).pushTokenCount, 1);
+    assert.equal((await fetch(baseUrl + '/auth/me', { headers: authHeaders(first.token) })).status, 401);
+    assert.equal((await register(renewed, 'tablet')).pushTokenCount, 1);
+    await post(other, '/auth/logout');
+    const remaining = await post(renewed, '/push/unregister', { deviceId: 'phone' });
+    assert.equal(remaining.pushTokenCount, 1, 'stale logout cannot clear a renewed session');
+  }, { PUSH_TEST_MODE: '1' });
+});
+
 test('push notification tokens can register, rotate, and unregister', async () => {
   await withServer(async (baseUrl) => {
     const player = await signup(baseUrl, `PushTester${Date.now()}`);
