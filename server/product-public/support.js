@@ -56,11 +56,11 @@
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
+        referrerPolicy: 'no-referrer',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           product: source,
           source,
-          website: window.location.href,
           name: values.name,
           email: values.email,
           category: values.category,
@@ -88,5 +88,11 @@
   });
 
   const query = new URLSearchParams(window.location.search);
-  if (query.get('support') === '1') openDialog();
+  if (query.get('support') === '1') {
+    if (query.get('topic') === 'deletion') {
+      form.elements.category.value = 'privacy';
+      form.elements.subject.value = 'Nine Below account deletion request';
+    }
+    openDialog();
+  }
 })();

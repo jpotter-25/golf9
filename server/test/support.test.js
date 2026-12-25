@@ -6,6 +6,10 @@ import {
   adminTickets,
   createSupportTicket,
   createPublicSupportTicket,
+  erasePlayerSupportTickets,
+  isOpenSupportTicket,
+  normalizeAdminStore,
+  updateSupportTicket,
   publicSupportTicket,
 } from '../admin.js';
 
@@ -16,11 +20,64 @@ function request() {
   };
 }
 
+test('deletion removes protected and legacy case content without linking separate contacts', () => {
+  const store = {};
+  const a = { userId: 'player-a', displayName: 'Case A' };
+  const body = { category: 'private category', subject: 'personal subject', message: 'personal message' };
+  const { ticket } = createSupportTicket(store, request(), a, body);
+  addSupportNote(store, ticket.ticketId, { adminId: 'staff' }, 'private note');
+  createSupportTicket(store, request(), { userId: 'player-b', displayName: 'Case B' }, body);
+  const web = createPublicSupportTicket(store, request(), { ...body, name: a.displayName, email: 'a@example.com' });
+  normalizeAdminStore(store);
+  const other = structuredClone(store.supportTickets.slice(1));
+  store.supportTickets.push({ ...body, ticketId: 'old', ...a, deviceHash: 'device', notes: [{ text: 'note' }] });
+  assert.ok(store.supportTickets[0].protectedPayloadEncrypted);
+  erasePlayerSupportTickets(store, a.userId);
+  erasePlayerSupportTickets(store, a.userId);
+  const restored = normalizeAdminStore(JSON.parse(JSON.stringify(store)));
+  const retained = restored.supportTickets.filter(t => t.accountErased);
+  assert.equal(retained.length, 2);
+  for (const item of retained) {
+    assert.notEqual(item.ticketId, ticket.ticketId);
+    assert.notEqual(item.ticketId, 'old');
+    assert.equal(item.createdAt % 86400000, 0);
+    assert.deepEqual(item, {
+      ticketId: item.ticketId, userId: null, accountErased: true, category: 'general',
+      status: 'closed', source: 'in_app', createdAt: item.createdAt, updatedAt: item.createdAt,
+    });
+    assert.ok(addSupportNote(restored, item.ticketId, {}, 'new text').error);
+    assert.ok(updateSupportTicket(restored, item.ticketId, { status: 'open' }).error);
+  }
+  assert.deepEqual(restored.supportTickets.filter(t => !t.accountErased), other);
+  assert.ok(publicSupportTicket(restored, web.ticket.publicReference, web.accessToken).ticket);
+  for (const includePii of [true, false]) {
+    assert.equal(adminTickets(restored, null, { includePii }).length, 2);
+  }
+});
+
+test('pre-existing deleted cases stay inaccessible without a historical rewrite', () => {
+  const store = {};
+  const web = createPublicSupportTicket(store, request(), {
+    name: 'Legacy', email: 'legacy@example.com', message: 'Protected old content',
+  });
+  const saved = store.supportTickets[0];
+  assert.ok(isOpenSupportTicket(saved));
+  saved.userId = 'deleted:legacy';
+  assert.equal(isOpenSupportTicket(saved), false);
+  for (const includePii of [true, false]) {
+    assert.deepEqual(adminTickets(store, null, { includePii }), []);
+  }
+  assert.ok(publicSupportTicket(store, web.ticket.publicReference, web.accessToken).error);
+  assert.ok(addSupportNote(store, saved.ticketId, {}, 'new note').error);
+  assert.ok(updateSupportTicket(store, saved.ticketId, { status: 'open' }).error);
+  assert.equal(store.supportTickets[0].protectedPayloadEncrypted, saved.protectedPayloadEncrypted);
+});
+
 test('public support tickets use private token links and expose only public conversation entries', () => {
   const store = {};
   const created = createPublicSupportTicket(store, request(), {
     product: 'ninebelow',
-    website: 'https://ninebelow.potterwell.com',
+    website: 'https://ninebelow.potterwell.com/?token=private#private',
     name: 'Test Player',
     email: 'player@example.com',
     category: 'gameplay',
@@ -29,6 +86,7 @@ test('public support tickets use private token links and expose only public conv
   });
 
   assert.equal(created.error, undefined);
+  assert.equal(adminTickets(store, null, { includePii: true })[0].website, 'https://ninebelow.potterwell.com');
   assert.ok(created.accessToken);
   assert.ok(created.ticket.publicReference);
   assert.equal(created.ticket.publicAccessTokenHash, undefined);

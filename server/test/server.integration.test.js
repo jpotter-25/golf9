@@ -237,7 +237,7 @@ test('public policy pages are available for store and social auth review', async
       assert.match(res.headers.get('content-type'), /text\/html/);
       assert.match(html, new RegExp(`<h1>${title}</h1>`));
       if (route !== '/account/delete') {
-        assert.match(html, /app-developer@potterwell\.com/);
+        assert.match(html, /support@potterwell\.com/);
       }
     }
 
@@ -249,6 +249,17 @@ test('public policy pages are available for store and social auth review', async
     const deletion = await (await fetch(`${baseUrl}/account/delete`)).text();
     assert.match(deletion, /Primary path/);
     assert.match(deletion, /Cannot access the app\?/);
+    assert.match(deletion, /Apple, Google, or Facebook/);
+    assert.match(deletion, /relay address/);
+    assert.match(deletion, /Not every sign-in method shares a verified email/);
+    assert.match(deletion, /Ownership verification is still required/);
+    for (const page of [privacy, deletion]) assert.ok(page.includes('href="/?support=1&amp;topic=deletion"'));
+    assert.match(deletion, /web form does not clear data stored on your devices/);
+    assert.doesNotMatch(deletion, /Any retained operational history has been detached/);
+    assert.match(privacy, /Website support requests and early-access registrations are separate/);
+    assert.match(privacy, /730 days after unsubscribe/);
+    assert.match(privacy, /30 days after the confirmation link expires/);
+    assert.match(deletion, /deleting the game account does not unsubscribe you/);
     assert.doesNotMatch(deletion, /mailto:/);
   });
 });
@@ -282,6 +293,10 @@ test('admin health dashboard requires authentication and returns safe live diagn
     assert.equal(health.checks.find(check => check.id === 'database').summary, 'Local JSON persistence is active outside production.');
     assert.equal(health.checks.find(check => check.id === 'email').status, 'healthy');
     assert.equal(health.checks.find(check => check.id === 'email').metrics[0].value, 'Test outbox');
+    const operations = health.checks.find(check => check.id === 'notifications-support');
+    const metrics = Object.fromEntries(operations.metrics.map(item => [item.label, item.value]));
+    assert.ok(['Pending', 'Running', 'Complete'].includes(metrics.Retention));
+    assert.equal(metrics['Legacy deleted cases for review'], '0');
     const serialized = JSON.stringify(health);
     assert.doesNotMatch(serialized, /health-dashboard-secret|smtp-secret-host|EARLY_ACCESS_TOKEN_SECRET|ADMIN_SMTP_PASS/);
   }, {
@@ -591,11 +606,13 @@ test('early-access website confirms consent, onboards a controlled wave, sends a
       body: JSON.stringify({ accessToken: trackingToken }),
     })).status, 404);
     const erasedSnapshot = JSON.parse(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8'));
-    const erasedFeedback = erasedSnapshot.supportTickets.find(ticket => ticket.publicReference === feedback.reference);
-    assert.match(erasedFeedback.protectedPayloadEncrypted, /^v1\./);
-    assert.equal(JSON.stringify(erasedFeedback).includes('early-access@gmail.com'), false);
-    assert.equal(erasedFeedback.publicAccessTokenHash, null);
-    assert.equal(erasedFeedback.contactEmail, '');
+    assert.ok(!erasedSnapshot.supportTickets.some(ticket => ticket.publicReference === feedback.reference
+      || ticket.ticketId === storedFeedback.ticketId || ticket.earlyAccessSignupId === storedFeedback.earlyAccessSignupId));
+    const erasedFeedback = erasedSnapshot.supportTickets.find(ticket => ticket.source === 'early_access' && ticket.accountErased);
+    assert.deepEqual(Object.keys(erasedFeedback).sort(),
+      ['accountErased', 'category', 'createdAt', 'source', 'status', 'ticketId', 'updatedAt', 'userId']);
+    assert.equal(erasedFeedback.userId, null);
+    assert.equal(erasedFeedback.status, 'closed');
   }, {
     SEED_ADMIN_ACCOUNT: '1',
     ADMIN_BOOTSTRAP_EMAIL: 'owner@example.com',
@@ -692,9 +709,96 @@ test('public support quietly rejects submissions whose bot trap was filled', asy
   });
 });
 
+test('web deletion uses linked credentials only and clears the same support data as in-app deletion', async () => {
+  await withServer(async (baseUrl, dataDir) => {
+    const admin = await adminLogin(baseUrl);
+    const post = (route, body, token) => fetch(baseUrl + route, {
+      method: 'POST', headers: token ? authHeaders(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(json);
+    const outbox = async () => (await json(await fetch(baseUrl + '/admin/api/auth/recovery/test-outbox', {
+      headers: adminHeaders(admin),
+    }))).messages;
+    for (const [method, email] of [
+      ['password', ''], ['apple', 'hidden@privaterelay.appleid.com'],
+      ['google', 'verified@example.com'], ['facebook', 'linked@example.com'], ['facebook', ''],
+    ]) {
+      const { token, user: { displayName } } = await signup(baseUrl, method);
+      const credential = { provider: method, idToken: `mock:${method}:linked:${email}:Player` };
+      if (method !== 'password') {
+        await post('/auth/social/link', credential, token);
+        const saved = JSON.parse(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8'));
+        const link = saved.users.find(user => user.displayName === displayName).authProviders[method];
+        assert.equal(link.displayName, '');
+        assert.equal(link.email, '');
+        if (email) {
+          assert.ok(link.contactEncrypted);
+          assert.ok(!JSON.stringify(link).includes(email));
+        }
+      }
+      await post('/support/tickets', { message: 'Deletion path fixture' }, token);
+      const confirmation = 'DELETE';
+      if (method === 'password') {
+        await post('/account/delete/password', { displayName, password: 'StrongPass9!', confirmation });
+      } else {
+        const { requestId } = await post('/account/delete/request', { displayName, email: email || 'other@example.com' });
+        const notice = (await outbox()).find(item => item.requestId === requestId);
+        if (email) {
+          assert.equal(notice?.to, email);
+          await post('/account/delete/confirm', { requestId, code: notice.code, confirmation });
+        } else {
+          assert.equal(notice, undefined);
+          assert.equal((await fetch(baseUrl + '/auth/me', { headers: authHeaders(token) })).status, 200);
+          await json(await fetch(baseUrl + '/auth/account', {
+            method: 'DELETE', headers: authHeaders(token),
+            body: JSON.stringify({ ...credential, method, confirmation }),
+          }));
+        }
+      }
+      assert.equal((await fetch(baseUrl + '/auth/me', { headers: authHeaders(token) })).status, 401);
+      const stored = JSON.parse(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8'));
+      assert.ok(stored.supportTickets.every(t => t.accountErased && !t.protectedPayloadEncrypted));
+    }
+  }, { SOCIAL_AUTH_TEST_MODE: '1', ADMIN_EMAIL_TEST_MODE: '1' });
+});
+
+test('deleting a former player removes their room chat without closing the lobby or erasing other posts', async () => {
+  await withServer(async baseUrl => {
+    const host = await signup(baseUrl, 'ChatHost');
+    const guest = await signup(baseUrl, 'ChatGuest');
+    const { room: { code } } = await json(await fetch(`${baseUrl}/rooms`, {
+      method: 'POST', headers: authHeaders(host.token), body: JSON.stringify({ maxPlayers: 3, rounds: 5 }),
+    }));
+    await json(await fetch(`${baseUrl}/rooms/${code}/join`, { method: 'POST', headers: authHeaders(guest.token) }));
+    const sockets = [host, guest].map(({ token }) =>
+      io(baseUrl, { transports: ['websocket'], auth: { token }, forceNew: true }));
+    try {
+      await Promise.all(sockets.map(socket => once(socket, 'connect')));
+      for (const socket of sockets) await emitAck(socket, 'room:join', { code });
+      await emitAck(sockets[0], 'chat:send', { code, text: 'Keep this greeting' });
+      await emitAck(sockets[1], 'chat:send', { code, text: 'Former guest greeting' });
+      assert.ok((await emitAck(sockets[1], 'room:leave', { code })).ok);
+      const read = async () => (await emitAck(sockets[0], 'room:join', { code })).chat.map(row => row.text);
+      assert.deepEqual(await read(), ['Keep this greeting', 'Former guest greeting']);
+      await json(await fetch(`${baseUrl}/auth/account`, {
+        method: 'DELETE', headers: authHeaders(guest.token),
+        body: JSON.stringify({ method: 'password', password: 'StrongPass9!', confirmation: 'DELETE' }),
+      }));
+      assert.deepEqual(await read(), ['Keep this greeting']);
+    } finally {
+      for (const socket of sockets) socket.disconnect();
+    }
+  });
+});
+
 test('authenticated account deletion requires fresh credentials and revokes the account', async () => {
-  await withServer(async (baseUrl) => {
+  await withServer(async (baseUrl, dataDir) => {
     const player = await signup(baseUrl, 'DeleteMe');
+    const { ticket } = await json(await fetch(`${baseUrl}/support/tickets`, {
+      method: 'POST', headers: authHeaders(player.token),
+      body: JSON.stringify({ message: 'Account deletion fixture' }),
+    }));
+    const tickets = async () => JSON.parse(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8')).supportTickets;
 
     const missingConfirmation = await fetch(`${baseUrl}/auth/account`, {
       method: 'DELETE',
@@ -717,6 +821,7 @@ test('authenticated account deletion requires fresh credentials and revokes the 
       }),
     });
     assert.equal(wrongPassword.status, 401);
+    assert.ok((await tickets()).some(t => t.ticketId === ticket.ticketId && t.protectedPayloadEncrypted));
 
     const deleted = await json(await fetch(`${baseUrl}/auth/account`, {
       method: 'DELETE',
@@ -728,6 +833,10 @@ test('authenticated account deletion requires fresh credentials and revokes the 
       }),
     }));
     assert.equal(deleted.ok, true);
+    assert.equal(deleted.deletedUserId, player.user.userId);
+    const after = await tickets();
+    assert.ok(!after.some(t => t.ticketId === ticket.ticketId || t.userId === player.user.userId));
+    assert.ok(after.some(t => t.accountErased && !t.protectedPayloadEncrypted));
 
     const oldSession = await fetch(`${baseUrl}/auth/me`, {
       headers: authHeaders(player.token),
@@ -956,6 +1065,7 @@ test('admin notifications can configure templates and send custom pushes', async
       }),
     }));
     assert.equal(saved.config.types.turn.title, 'Nine Below turn');
+    assert.equal(saved.config.types.turn.body, 'Your table is waiting.');
 
     const send = audience => fetch(`${baseUrl}/admin/api/notifications/send`, {
       method: 'POST', headers: adminHeaders(admin),
@@ -1042,8 +1152,8 @@ test('turn push waits for background, targets the next player once and respects 
       const turnMessages = outbox.messages.filter(message => message.data?.type === 'turn');
       assert.equal(turnMessages.length, 1);
       assert.equal(turnMessages[0].channelId, 'game-alerts');
-      assert.equal(turnMessages[0].data.roomCode, code);
-      assert.equal(turnMessages[0].data.displayName, game.players[game.currentPlayerIndex].name);
+      assert.deepEqual(turnMessages[0].data, { type: 'turn' });
+      assert.equal(turnMessages[0].body, 'Your table is waiting.');
 
       const waitingSocket = activeSocket === socketOne ? socketTwo : socketOne;
       const targetFor = socket => socket === socketOne
@@ -1228,7 +1338,8 @@ test('social auth gates new accounts and links existing profiles', async () => {
     assert.equal(needsProfile.requiresProfile, true);
     assert.equal(needsProfile.provider, 'google');
     assert.equal(needsProfile.inviteRequired, true);
-    assert.equal(needsProfile.suggestedDisplayName, 'GolfyGoogle');
+    assert.equal(needsProfile.suggestedDisplayName, '');
+    assert.doesNotMatch(JSON.stringify(needsProfile), /Golfy|golf@example/);
 
     const blocked = await fetch(`${baseUrl}/auth/social/login`, {
       method: 'POST',
@@ -2415,6 +2526,25 @@ test('records local match history without trusting client-authored progression',
     const completed = await json(await fetch(`${baseUrl}/results/me`, { headers: authHeaders(account.token) }));
     assert.equal(completed.results.length, 1);
     assert.equal(completed.results[0].players[0].progression.xpGained, recorded.progression.xpGained);
+  });
+});
+
+test('pass and play sync saves scores but not custom guest names', async () => {
+  await withServer(async (baseUrl) => {
+    const account = await signup(baseUrl, `Table${Date.now()}`);
+    const headers = authHeaders(account.token);
+    const posted = await json(await fetch(`${baseUrl}/results/local`, {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        clientResultId: `local-privacy-${Date.now()}`, mode: 'passplay',
+        players: [{ total: 30 }, { displayName: 'PrivateGuest', total: 20 }],
+      }),
+    }));
+    assert.equal(posted.result.players[1].displayName, 'Player 2');
+    const saved = await json(await fetch(`${baseUrl}/results/me`, { headers }));
+    assert.equal(saved.results[0].players[1].won, true);
+    assert.equal(saved.results[0].players[1].total, 20);
+    assert.doesNotMatch(JSON.stringify(saved), /PrivateGuest/);
   });
 });
 

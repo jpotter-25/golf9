@@ -284,6 +284,17 @@ function normalizeClubEvent(club, now = Date.now()) {
   };
 }
 
+// Deleted players can still have a pinned post after leaving a club.
+// Removing only attribution would leave their free text visible.
+export function eraseClubAnnouncements(club, userId) {
+  if (!userId || !Array.isArray(club.announcements)) return false;
+  const kept = club.announcements.filter(item => item?.userId !== userId && item?.authorUserId !== userId);
+  if (kept.length === club.announcements.length) return false;
+  club.announcements = kept;
+  club.updatedAt = Date.now();
+  return true;
+}
+
 export function normalizeClubRecord(club, now = Date.now(), rankedSeason = null, clubConfig = DEFAULT_CLUB_CONFIG) {
   const config = normalizeClubConfig(clubConfig || DEFAULT_CLUB_CONFIG);
   club.clubId = String(club.clubId || club.id || '');

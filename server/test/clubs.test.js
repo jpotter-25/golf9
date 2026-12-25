@@ -7,6 +7,7 @@ import {
   clubProgressionSnapshot,
   createClubRecord,
   donateToClubTreasury,
+  eraseClubAnnouncements,
   findClubMember,
   memberCapForLevel,
   normalizeClubBranding,
@@ -16,6 +17,17 @@ import {
   setClubTreasuryGoal,
   syncClubRewards,
 } from '../clubs.js';
+
+test('account erasure removes authored announcement text, including legacy posts, but not other authors', () => {
+  const other = { userId: 'other', displayName: 'Same', text: 'Keep' };
+  const admin = { authorUserId: 'admin', text: 'Admin message' };
+  const club = { announcements: [other, { userId: 'removed', displayName: 'Same', text: 'Personal' },
+    { authorUserId: 'removed', text: 'Legacy' }, admin] };
+  assert.equal(eraseClubAnnouncements(club, 'removed'), true);
+  assert.deepEqual(club.announcements, [other, admin]);
+  assert.equal(eraseClubAnnouncements(club, 'removed'), false);
+  assert.equal(eraseClubAnnouncements(club, undefined), false);
+});
 
 test('club levels and member caps scale at planned thresholds', () => {
   assert.equal(memberCapForLevel(1), 15);

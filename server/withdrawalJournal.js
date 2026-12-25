@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { persistentCredentialVerifier } from './securityTokens.js';
 
+const DAY = 86400000;
 const filename = /^withdrawals-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const kinds = new Set(['player', 'withdrawal', 'signup']);
 const dayOf = at => new Date(at).toISOString().slice(0, 10);
@@ -16,9 +17,14 @@ export function recoveryReference(kind, id, env) {
 // and an empty .ninebelow-journal-v1 marker outside the snapshot set.
 export function createWithdrawalJournal(env = process.env, prepare = null) {
   const dir = env.PRIVACY_JOURNAL_DIR;
+  const days = Number(env.PRIVACY_OLDEST_BACKUP_DAYS);
   const enabled = !!dir;
+  // A duration alone cannot cover manual snapshots without an expiry. A
+  // fixed lower bound may be advanced only after another backup inventory.
+  const floor = env.PRIVACY_BACKUP_FLOOR_UTC;
   let failed = false;
   let verified = false;
+  let bounded = false;
   let continuity = 'unverified';
   let canInitialize = !prepare;
   let prepared = false;
@@ -81,14 +87,14 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
     pending.set(ref, { kind, ref, at });
     flush();
   }
-  function maintain() {
+  function maintain(at) {
     if (!enabled) return;
     failed = false;
     verified = false;
     flush();
     if (failed) return;
     try {
-      read(); // Verify the full journal; never expire evidence in this release.
+      read(); // Reject malformed evidence before considering any file for expiry.
       // Being able to read yesterday's witness does not prove that today's
       // mount accepts new files (read-only remount, permissions, quota).
       const nonce = randomUUID();
@@ -99,14 +105,22 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
       } finally {
         fs.unlinkSync(probe);
       }
+      const first = Date.parse(floor);
+      bounded = Number.isSafeInteger(days) && days >= 35 && Number.isSafeInteger(first)
+        && first > 0 && first <= at && dayOf(first) === floor;
       verified = true;
+      if (!bounded || env.PRIVACY_RETENTION_MODE !== 'enforce' || env.PRIVACY_JOURNAL_PRUNE !== '1') return;
+      const cutoff = dayOf(Math.min(first, at - days * DAY) - 7 * DAY);
+      for (const { file, day } of files()) {
+        if (day < cutoff && dayOf(Date.parse(day)) === day) fs.unlinkSync(file);
+      }
     } catch { failed = true; }
   }
   function status() {
     if (!enabled) return 'Not configured';
     if (failed) return 'Review required';
     if (!verified) return 'Pending';
-    return 'Backup hold'; // No journal expiry in the report-only release.
+    return bounded ? 'Configured' : 'Backup hold';
   }
   function read(comparisonEnv = env) {
     if (!enabled || failed) throw new Error('Journal unavailable');
@@ -136,7 +150,7 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
 export const journalMount = '/ninebelow-journal';
 export function mountedJournal(env = process.env) {
   const dir = path.join(journalMount, 'records');
-  return createWithdrawalJournal({ ...env, PRIVACY_JOURNAL_DIR: dir }, () => {
+  return createWithdrawalJournal({ ...env, PRIVACY_JOURNAL_DIR: dir, PRIVACY_JOURNAL_PRUNE: '0' }, () => {
     if (env.RAILWAY_VOLUME_MOUNT_PATH !== journalMount || !env.RAILWAY_VOLUME_NAME
       || !fs.lstatSync(journalMount).isDirectory()
       || !fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').some(line => line.split(' ')[4] === journalMount)) {

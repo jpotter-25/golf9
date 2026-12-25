@@ -26,6 +26,7 @@ const COLLECTION_TABLES = [
   ['early_access_deliveries', 'delivery_id'],
 ];
 const META_KEYS = ['rankedSeason', 'competitiveConfig', 'economyConfig', 'notificationConfig', 'availabilityConfig', 'afkConfig', 'forfeitConfig', 'releasePolicy', 'earlyAccessConfig'];
+
 // SQL heap order is not chain order (and timestamps can tie). Follow unique
 // links. Never rewrite history, invent a missing parent or drop a legacy branch.
 function orderedAudit(rows, anchor) {
@@ -419,6 +420,7 @@ export class PostgresStore {
     const meta = await this.pool.query('SELECT key, value FROM golf9_meta');
     for (const row of meta.rows) {
       if (META_KEYS.includes(row.key)) state[row.key] = row.value;
+      if (row.key === 'auditAnchor') state.auditAnchor = row.value;
       if (row.key === 'stateRevision') this.stateRevision = Math.max(0, Number(row.value) || 0);
     }
 
@@ -429,7 +431,7 @@ export class PostgresStore {
       else if (table === 'catalog_draft') state.catalog.draft = values;
       else if (table === 'catalog_versions') state.catalog.versions = values;
       else if (table === 'admin_sessions') state.adminSessions = values;
-      else if (table === 'admin_audit') state.adminAudit = orderedAudit(values);
+      else if (table === 'admin_audit') state.adminAudit = orderedAudit(values, state.auditAnchor);
       else if (table === 'admin_recovery_requests') state.adminRecoveryRequests = values;
       else if (table === 'account_deletion_requests') state.accountDeletionRequests = values;
       else if (table === 'provider_transactions') state.providerTransactions = values;
@@ -445,7 +447,7 @@ export class PostgresStore {
     return state;
   }
 
-  async save(state, artwork = null) {
+  async save(state, artwork = null, retention = null) {
     await this.migrate();
     const client = await this.writeConnection();
     try {
@@ -523,6 +525,46 @@ export class PostgresStore {
             batch.flat()
           );
         }
+      }
+      // Merged signup rows don't disappear on snapshot replacement. Commit
+      // expiry with feedback cleanup, never deleting a newer subscription.
+      if (retention?.removedSignupIds?.length) {
+        const active = new Set((state.earlyAccessSignups || []).map(row => row.signupId));
+        const ids = retention.removedSignupIds.filter(id => !active.has(id));
+        if (ids.length) await client.query(`
+          DELETE FROM golf9_early_access_signups
+           WHERE data->>'signupId' = ANY($1::text[])
+             AND data->>'consentStatus' IN ('pending', 'unsubscribed')
+             AND COALESCE((data->>'updatedAt')::numeric, 0) <= $2
+        `, [ids, retention.at]);
+      }
+      if (retention?.deliveryIds?.length) {
+        const live = new Set((state.earlyAccessDeliveries || []).map(row => row.deliveryId));
+        await client.query(`
+          DELETE FROM golf9_early_access_deliveries
+           WHERE delivery_id = ANY($1::text[])
+             AND data->>'status' IN ('sent', 'skipped', 'failed')
+             AND (data->>'updatedAt')::numeric BETWEEN 1 AND $2
+        `, [retention.deliveryIds.filter(id => !live.has(id)), retention.deliveryCutoff]);
+      }
+      // Ordinary saves stay append-only. Advance the boundary only in
+      // the same transaction as removal of the exact expired prefix.
+      if (retention?.auditIds?.length) {
+        const ids = new Set(retention.auditIds);
+        if (!state.auditAnchor || state.adminAudit.some(row => ids.has(row.auditId))) {
+          throw new Error('Audit retention boundary mismatch');
+        }
+        const removed = await client.query(`
+          DELETE FROM golf9_admin_audit
+           WHERE audit_id = ANY($1::text[])
+             AND (data->>'createdAt')::numeric BETWEEN 1 AND $2
+           RETURNING audit_id
+        `, [retention.auditIds, retention.auditThrough]);
+        if (removed.rows.length !== ids.size) throw new Error('Incomplete audit retirement');
+        await client.query(`
+          INSERT INTO golf9_meta (key, value, updated_at) VALUES ('auditAnchor', $1::jsonb, NOW())
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        `, [json(state.auditAnchor)]);
       }
       await client.query(`
         INSERT INTO golf9_meta (key, value, updated_at)
@@ -613,8 +655,7 @@ export class PostgresStore {
           testerStage: signup.testerStage,
           selectedAt: signup.selectedAt,
           invitedAt: signup.invitedAt,
-          activatedAt: signup.activatedAt,
-          activatedUserId: signup.activatedUserId,
+          // Activation belongs to the account lifecycle, never the mail queue.
           updatedAt: signup.updatedAt,
         };
         await client.query(`
@@ -704,19 +745,13 @@ export class PostgresStore {
     return operation;
   }
 
-  async deleteEarlyAccessSignups(signupIds = []) {
-    const ids = [...new Set(signupIds.map(String).filter(Boolean))];
-    if (!ids.length) return;
-    await this.writeQuery("DELETE FROM golf9_early_access_signups WHERE data->>'signupId' = ANY($1::text[])", [ids]);
-  }
-
   // Authentication handoffs must be committed before returning success or
   // exchanging a one-use provider code. Unlike background flush(), errors propagate.
-  saveCritical(stateFactory, artwork = null) {
+  saveCritical(stateFactory, artwork = null, retention = null) {
     if (this.pendingSave) clearTimeout(this.pendingSave);
     this.pendingSave = null;
     this.pendingStateFactory = null;
-    const operation = this.lastSave.then(() => this.save(stateFactory(), artwork));
+    const operation = this.lastSave.then(() => this.save(stateFactory(), artwork, retention));
     this.lastSave = operation.then(() => this.recordSaveSuccess()).catch(error => {
       this.recordSaveFailure(error);
     });

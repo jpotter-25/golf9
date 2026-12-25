@@ -84,6 +84,25 @@ function emptyAggregate(clubId, name) {
   return { clubId, name, victories: 0, rankedResults: 0 };
 }
 
+// Fold only once, in the same snapshot as removal of the source results.
+// No player IDs, names, timestamps or opponent history in the carry-forward.
+export function rollUpRankedResults(clubs, expired) {
+  const seen = new Set();
+  for (const result of expired) {
+    if (!isRankedResult(result)) continue;
+    for (const player of result.players || []) {
+      const club = clubs.get(clubIdForStandingPlayer(player));
+      if (!club) continue;
+      const key = `${result.resultId}:${safeText(player.userId, player.displayName)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      club.archivedStandings ||= { victories: 0, rankedResults: 0 };
+      club.archivedStandings.rankedResults++;
+      if (isEligibleClubVictory(player)) club.archivedStandings.victories++;
+    }
+  }
+}
+
 function compareAggregates(a, b) {
   return b.victories - a.victories || a.name.localeCompare(b.name) || a.clubId.localeCompare(b.clubId);
 }
@@ -140,6 +159,16 @@ export function buildClubStandings({
   const clubMap = new Map(values(clubs).filter(club => club?.clubId).map(club => [String(club.clubId), club]));
   const aggregates = new Map();
   const processedPlayers = new Set();
+  if (window.key === 'all_time') {
+    for (const [id, club] of clubMap) {
+      if (!club.archivedStandings) continue;
+      aggregates.set(id, {
+        ...emptyAggregate(id, safeText(club.name, 'Unknown Club')),
+        rankedResults: Math.max(0, safeInteger(club.archivedStandings.rankedResults, 0)),
+        victories: Math.max(0, safeInteger(club.archivedStandings.victories, 0)),
+      });
+    }
+  }
 
   for (const result of results) {
     if (!isRankedResult(result) || !resultInWindow(result, window)) continue;

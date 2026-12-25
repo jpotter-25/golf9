@@ -6,7 +6,8 @@ import vm from 'node:vm';
 // Execute the actual index.js adapter without starting a server or connecting
 // to a live database. JSON integration tests cannot exercise this branch.
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
-const adapter = source.match(/async function persistProviderState\(\) \{[\s\S]*?^\}/m)?.[0];
+const adapter = source.match(/async function persistCriticalState\(retention = null\) \{[\s\S]*?^\}/m)?.[0];
+assert.match(source, /createProviderAuth\(\{ records: providerTransactions, save: persistCriticalState \}\)/);
 assert.ok(adapter, 'The provider persistence adapter must be present.');
 
 function loadAdapter(overrides = {}) {

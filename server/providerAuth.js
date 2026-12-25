@@ -179,7 +179,7 @@ export function createProviderAuth({
           // No email scope or Graph access in Limited Login. Never treat an
           // unverified email claim as an account-recovery credential.
           profile = { provider, providerUserId: claims.sub, email: '', emailVerified: false,
-            displayName: typeof claims.name === 'string' ? claims.name.slice(0, 120) : '' };
+            displayName: '' };
         }
         record.profileEncrypted = encrypt(profile);
         record.status = 'verified';

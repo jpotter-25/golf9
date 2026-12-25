@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createDatabaseSslConfig, PostgresStore } from '../postgresStore.js';
 import { writeAudit } from '../admin.js';
-import { retentionReport } from '../retentionReport.js';
+import { sweepPrivacy } from '../privacyRetention.js';
 
 test('a legacy fork keeps all rows, extends a stable leaf and blocks disposal after restart', async () => {
   const row = (auditId, previousHash, createdAt) => ({ auditId, entryHash: auditId, previousHash, createdAt });
@@ -22,15 +22,15 @@ test('a legacy fork keeps all rows, extends a stable leaf and blocks disposal af
   assert.deepEqual(first.adminAudit, second.adminAudit);
   assert.deepEqual(first.adminAudit, [root, left, right]);
   const last = first.adminAudit.at(-1);
-  writeAudit(first, { headers: {} }, null, 'fixture');
+  writeAudit(first, {}, null, 'fixture');
   const added = first.adminAudit.at(-1);
   assert.equal(added.previousHash, last.entryHash);
   const reopened = await load([added, left, right, root]);
   assert.equal(reopened.adminAudit.at(-1).entryHash, added.entryHash);
   const state = { admin: reopened, early: {}, users: new Map(), clubs: new Map(), results: [] };
-  const report = retentionReport(state, Date.now() + 400 * 86400000, {});
-  assert.equal(report.review.auditChain, 1);
-  assert.equal(report.changes.audit, undefined);
+  const report = sweepPrivacy(state, Date.now() + 400 * 86400000, { PRIVACY_RETENTION_MODE: 'enforce' });
+  assert.equal(report.summary.review.auditChain, 1);
+  assert.deepEqual(report.disposal.auditIds, []);
   assert.deepEqual(reopened.adminAudit, [root, left, right, added]);
   assert.deepEqual((await load([left, root])).adminAudit, [root, left]);
 });
@@ -541,6 +541,8 @@ test('postgres queue completion updates only lifecycle fields on a still-consent
       updatedAt: 10,
       consentStatus: 'confirmed',
       contactEncrypted: 'must-not-be-written-by-the-queue',
+      activatedUserId: 'stale-player',
+      activatedAt: 9,
     },
   });
 
@@ -551,5 +553,7 @@ test('postgres queue completion updates only lifecycle fields on a still-consent
   const written = JSON.parse(signupUpdate.params[1]);
   assert.equal(written.testerStage, 'invited');
   assert.equal('contactEncrypted' in written, false);
+  assert.equal('activatedUserId' in written, false);
+  assert.equal('activatedAt' in written, false);
   assert.equal('consentStatus' in written, false);
 });
