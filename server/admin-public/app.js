@@ -1396,6 +1396,7 @@ async function loadTickets() {
         </label>
         <label>Reply or note
           <textarea class="ticket-note" maxlength="800" placeholder="${ticket.publicAccessEnabled ? 'Write a requester reply or an internal note' : 'Write an internal note'}"></textarea>
+          ${ticket.publicAccessEnabled ? '<small>Public replies appear on the private case page. The requester gets an email notice without the reply text.</small>' : ''}
         </label>
         <div class="support-actions">
           <button class="ticket-update">Update Status</button>

@@ -245,6 +245,8 @@ test('public policy pages are available for store and social auth review', async
     assert.match(privacy, /Settings &gt; Account and sign-in &gt; Delete My Account/);
     assert.match(privacy, /including people who are not your friends/);
     assert.match(privacy, /up to five recent matches/);
+    assert.match(privacy, /does not itself erase identifiers held by delivery providers/);
+    assert.match(privacy, /without copying the reply text/);
     assert.match(privacy, /href="\/account\/delete"/);
     assert.doesNotMatch(privacy, /request deletion at <a href="mailto:/);
 
@@ -357,13 +359,41 @@ test('public support returns a private tracking link and queues both email copie
 
     await new Promise(resolve => setTimeout(resolve, 50));
     const admin = await adminLogin(baseUrl);
+    const ticketsUrl = baseUrl + '/admin/api/support/tickets';
+    const inbox = await json(await fetch(ticketsUrl, { headers: adminHeaders(admin) }));
+    const ticket = inbox.tickets.find(item => item.publicReference === payload.reference);
+    assert.ok(ticket);
+    const url = ticketsUrl + '/' + ticket.ticketId;
+    for (const note of [{ public: false, note: 'Internal detail.' }, { public: true, note: 'Private staff response.' }]) {
+      await json(await fetch(url + '/notes', {
+        method: 'POST', headers: adminHeaders(admin), body: JSON.stringify(note),
+      }));
+    }
+    const updated = await json(await fetch(`${baseUrl}/support/public/${payload.reference}/access`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: payload.accessToken }),
+    }));
+    assert.match(JSON.stringify(updated.ticket), /Private staff response/);
+    assert.doesNotMatch(JSON.stringify(updated.ticket), /Internal detail/);
+    for (const status of ['resolved', 'closed']) {
+      await json(await fetch(url, {
+        method: 'PATCH', headers: adminHeaders(admin), body: JSON.stringify({ status }),
+      }));
+    }
     const outbox = await json(await fetch(`${baseUrl}/admin/api/auth/recovery/test-outbox`, {
       headers: adminHeaders(admin),
     }));
-    assert.ok(outbox.messages.some(message => (
-      message.type === 'support-opened-requester'
-      && message.to === 'support-test@example.com'
-    )));
+    const requester = outbox.messages.filter(message => message.to === 'support-test@example.com');
+    assert.equal(requester.length, 4);
+    assert.doesNotMatch(JSON.stringify(outbox.messages), /Support Tester|form verification|verifies private|Secret reply|Internal detail|Private staff response/i);
+    const opened = requester.find(message => message.type === 'support-opened-requester');
+    assert.ok(opened.text.includes(payload.trackingUrl));
+    const updates = requester.filter(message => message.type === 'support-requester-update');
+    assert.equal(updates.length, 3);
+    assert.ok(updates.every(message => !message.text.includes(payload.accessToken)));
+    assert.ok(updates.some(message => message.text.includes('new reply')));
+    assert.ok(updates.some(message => message.text.includes('marked resolved')));
+    assert.ok(updates.some(message => message.text.includes('closure receipt')));
     const alerts = outbox.messages.filter(message => message.to === 'support@potterwell.com');
     assert.deepEqual(alerts.map(message => message.type).sort(), ['support-opened-staff', 'support-requester-reply']);
     for (const alert of alerts) {
@@ -1100,6 +1130,8 @@ test('admin notifications can configure templates and send custom pushes', async
     const outbox = await json(await fetch(`${baseUrl}/admin/api/notifications/test-outbox`, { headers: adminHeaders(admin) }));
     assert.ok(outbox.messages.some(message => message.title === 'Test broadcast' && message.to === 'ExponentPushToken[custom-token-one]'));
     assert.equal(outbox.messages.length, 1);
+    const lifetime = outbox.messages[0].expiration * 1000 - outbox.messages[0].sentAt;
+    assert.ok(lifetime > 86_398_000 && lifetime <= 86_400_000);
     const broadcast = await json(await send({ confirmBroadcast: true }));
     assert.equal(broadcast.queued, 1);
   }, { PUSH_TEST_MODE: '1', SEED_ADMIN_ACCOUNT: '1' });
@@ -1160,6 +1192,9 @@ test('turn push waits for background, targets the next player once and respects 
       const turnMessages = outbox.messages.filter(message => message.data?.type === 'turn');
       assert.equal(turnMessages.length, 1);
       assert.equal(turnMessages[0].channelId, 'game-alerts');
+      assert.equal(turnMessages[0].expiration, Math.floor(game.turnEndsAt / 1000));
+      assert.ok(turnMessages[0].expiration * 1000 > turnMessages[0].sentAt);
+      assert.equal(turnMessages[0].ttl, undefined);
       assert.deepEqual(turnMessages[0].data, { type: 'turn' });
       assert.equal(turnMessages[0].body, 'Your table is waiting.');
 
@@ -1329,6 +1364,30 @@ test('pre-alpha invite gate blocks open signup and consumes admin-created invite
     });
     assert.equal(exhausted.status, 403);
   }, { REQUIRE_INVITE_CODE: '1', SEED_ADMIN_ACCOUNT: '1' });
+});
+
+test('login, linking and deletion never forward verifier errors to players', async () => {
+  await withServer(async baseUrl => {
+    const player = await signup(baseUrl, 'PrivateAuth');
+    const headers = authHeaders(player.token);
+    for (const provider of ['google', 'facebook', 'apple']) {
+      const field = provider === 'facebook' ? 'accessToken' : 'idToken';
+      const bad = { provider, [field]: 'private-fixture' };
+      const expectSafeError = async (route, body, method = 'POST') => {
+        const res = await fetch(baseUrl + route, { method, headers, body: JSON.stringify(body) });
+        assert.equal(res.status, 401);
+        assert.deepEqual(await res.json(), { error: 'Sign-in expired or could not be verified. Please start again.' });
+      };
+      await expectSafeError('/auth/social/login', bad);
+      await expectSafeError('/auth/social/link', bad);
+      await json(await fetch(baseUrl + '/auth/social/link', {
+        method: 'POST', headers,
+        body: JSON.stringify({ provider, [field]: `mock:${provider}:fixture::Player` }),
+      }));
+      await expectSafeError('/auth/account', { ...bad, method: provider, confirmation: 'DELETE' }, 'DELETE');
+    }
+    assert.equal((await fetch(baseUrl + '/auth/me', { headers })).status, 200);
+  }, { SOCIAL_AUTH_TEST_MODE: '1' });
 });
 
 test('social auth gates new accounts and links existing profiles', async () => {
