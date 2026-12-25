@@ -1814,7 +1814,7 @@ function renderNotifications(config, stats = {}) {
       <label>Message
         <textarea data-field="body" rows="2">${escapeHtml(item.body || '')}</textarea>
       </label>
-      <p class="muted">Template variables: {roomCode}, {displayName}, {reward}, {fromDisplayName}</p>
+      <p class="muted">Visible on lock screens. Do not include names, codes or private content. Only {reward} in Daily Bonus is supported. Other variables reset that field to its default.</p>
     `;
     return row;
   });

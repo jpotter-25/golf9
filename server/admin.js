@@ -149,6 +149,46 @@ function resetAuthenticator(admin) {
   admin.mfaMethod = admin.mfaEnabled === false ? 'none' : 'pending';
 }
 
+// Keep a closed case count by day, never a cross-reference to the player,
+// another case or match history. Rebuild by allowlist, including on reload.
+function erasedCase(ticket) {
+  const day = Math.floor((Number(ticket.updatedAt) || now()) / 86400000) * 86400000;
+  return {
+    ticketId: String(ticket.ticketId), accountErased: true, userId: null,
+    source: ticket.source === 'early_access' ? 'early_access' : 'in_app', category: 'general', status: 'closed',
+    createdAt: day, updatedAt: day,
+  };
+}
+
+export function erasePlayerSupportTickets(store, userId) {
+  if (!userId) return;
+  store.supportTickets = store.supportTickets.map(ticket =>
+    ticket.userId === userId ? erasedCase({ ticketId: crypto.randomUUID(), updatedAt: now() }) : ticket
+  );
+}
+
+export function eraseSignupFeedback(store, signupIds, at = now()) {
+  const targets = new Set(signupIds.filter(Boolean));
+  if (!targets.size) return 0;
+  let count = 0;
+  store.supportTickets = store.supportTickets.map(ticket => {
+    if (!targets.has(ticket.earlyAccessSignupId)) return ticket;
+    count += 1;
+    return erasedCase({ ticketId: crypto.randomUUID(), updatedAt: at, source: 'early_access' });
+  });
+  return count;
+}
+
+// Older deletions left encrypted content behind. Exclude those cases from
+// support access without silently migrating historical records on startup.
+function isDeletedCase(ticket) {
+  return ticket.accountErased === true || String(ticket.userId || '').startsWith('deleted:');
+}
+
+export function isOpenSupportTicket(ticket) {
+  return !isDeletedCase(ticket) && !['resolved', 'closed'].includes(ticket.status);
+}
+
 function supportPrivatePayload(ticket) {
   const protectedPayload = decryptEarlyAccessContact(ticket?.protectedPayloadEncrypted, process.env) || {};
   return {
@@ -321,7 +361,7 @@ export function normalizeAdminStore(store) {
 
   store.supportTickets = store.supportTickets
     .filter(ticket => ticket?.ticketId)
-    .map(ticket => ({
+    .map(ticket => ticket.accountErased === true ? erasedCase(ticket) : ({
       ticketId: String(ticket.ticketId),
       userId: ticket.userId ? String(ticket.userId) : null,
       displayName: safeString(ticket.displayName, 40),
@@ -337,6 +377,8 @@ export function normalizeAdminStore(store) {
       publicAccessRevokedAt: Number(ticket.publicAccessRevokedAt) || null,
       category: safeString(ticket.category || 'general', 40),
       status: VALID_TICKET_STATUSES.has(ticket.status) ? ticket.status : 'open',
+      closedAt: ['resolved', 'closed'].includes(ticket.status)
+        ? Number(ticket.closedAt) || Number(ticket.updatedAt) || null : null,
       subject: safeString(ticket.subject || 'Player support request', 100),
       message: safeString(ticket.message, SUPPORT_TICKET_MAX_LENGTH),
       deviceHash: ticket.deviceHash ? String(ticket.deviceHash) : null,
@@ -358,6 +400,7 @@ export function normalizeAdminStore(store) {
     }));
 
   for (const ticket of store.supportTickets) {
+    if (isDeletedCase(ticket)) continue;
     const payload = supportPrivatePayload(ticket);
     if (!ticket.protectedPayloadEncrypted || ticket.notes.length > 0 || ticket.message || ticket.contactEmail || ticket.contactName || ticket.displayName || ticket.website) {
       protectSupportPrivatePayload(ticket, payload);
@@ -603,16 +646,9 @@ export function seedDevelopmentAdmin(store, env = process.env) {
   return true;
 }
 
-function requestMeta(req) {
-  return {
-    ipHash: hashValue(req.ip || req.socket?.remoteAddress || ''),
-    userAgent: safeString(req.headers['user-agent'] || '', 180),
-  };
-}
-
 export function writeAudit(store, req, admin, action, target = {}, details = {}) {
   normalizeAdminStore(store);
-  const previousHash = store.adminAudit.at(-1)?.entryHash || '';
+  const previousHash = store.adminAudit.at(-1)?.entryHash || store.auditAnchor || '';
   const entry = {
     auditId: crypto.randomUUID(),
     adminId: admin?.adminId || null,
@@ -621,7 +657,6 @@ export function writeAudit(store, req, admin, action, target = {}, details = {})
     target,
     details,
     createdAt: now(),
-    ...requestMeta(req || {}),
     previousHash,
   };
   entry.entryHash = hashValue(JSON.stringify(entry));
@@ -809,7 +844,6 @@ export function createAdminSession(store, req, admin) {
     mfaVerifiedAt: null,
     mfaEnrollmentRequired: admin.mfaEnabled !== false && admin.mfaMethod === 'pending',
     createdAt: now(),
-    ...requestMeta(req),
   };
   store.adminSessions.push(session);
   admin.lastLoginAt = now();
@@ -898,7 +932,6 @@ export async function requestAdminPasswordRecovery(store, req, identifier, sendR
     expiresAt: now() + ADMIN_RECOVERY_TTL_MS,
     attempts: 0,
     usedAt: null,
-    ...requestMeta(req),
   };
   store.adminRecoveryRequests.push(request);
   writeAudit(store, req, admin, 'admin.password_recovery.requested', { adminId: admin.adminId });
@@ -1196,7 +1229,8 @@ export function trackUserDevice(user, req, rawDeviceId = null) {
   const source = rawDeviceId || req.headers['x-golf9-device-id'] || req.headers['x-device-id'] || '';
   if (!source) return null;
   const deviceHash = persistentCredentialVerifier(source, 'device-risk-signal');
-  const platform = safeString(req.headers['x-golf9-platform'] || req.headers['user-agent'] || 'unknown', 80);
+  const platform = ['ios', 'android', 'web'].includes(req.headers['x-golf9-platform'])
+    ? req.headers['x-golf9-platform'] : 'unknown';
   const existing = user.knownDevices.find(device => device.deviceHash === deviceHash);
   if (existing) {
     existing.lastSeenAt = now();
@@ -1257,7 +1291,7 @@ export function createSupportTicket(store, req, user, body = {}) {
     if (userTickets.length >= SUPPORT_TOTAL_TICKET_LIMIT_PER_USER) {
       return { error: 'Your support history has reached its limit. Reply to an existing case or contact Potterwell support.' };
     }
-    const activeTickets = userTickets.filter(ticket => !['resolved', 'closed'].includes(ticket.status));
+    const activeTickets = userTickets.filter(isOpenSupportTicket);
     if (activeTickets.length >= SUPPORT_ACTIVE_TICKET_LIMIT_PER_USER) {
       return { error: 'You have too many active support cases. Reply to an existing case before opening another.' };
     }
@@ -1278,7 +1312,7 @@ export function createSupportTicket(store, req, user, body = {}) {
     status: 'open',
     subject: safeString(body.subject || 'Player support request', 100),
     message,
-    deviceHash: trackUserDevice(user, req, body.deviceId) || null,
+    deviceHash: null,
     createdAt: now(),
     updatedAt: now(),
     assignedAdminId: null,
@@ -1316,7 +1350,8 @@ export function createPublicSupportTicket(store, req, body = {}) {
   const subject = safeString(body.subject || 'Website support request', 100);
   const message = safeString(body.message, SUPPORT_TICKET_MAX_LENGTH);
   const category = safeString(body.category || 'general', 40);
-  const website = safeString(body.website, 160);
+  // Older web clients included the entire address, potentially including private links.
+  const website = source === 'potterwell' ? 'https://potterwell.com' : 'https://ninebelow.potterwell.com';
   if (contactName.length < 2) return { error: 'Enter your name.' };
   if (!contactEmail) return { error: 'Enter a valid email address.' };
   if (subject.length < 3) return { error: 'Enter a short subject.' };
@@ -1387,7 +1422,7 @@ function findPublicTicket(store, reference, accessToken) {
   normalizeAdminStore(store);
   const normalizedReference = safeString(reference, 24).toUpperCase();
   const ticket = store.supportTickets.find(item => item.publicReference === normalizedReference);
-  if (!ticket?.publicAccessTokenHash || !accessToken || ticket.publicAccessRevokedAt) return null;
+  if (!ticket?.publicAccessTokenHash || isDeletedCase(ticket) || !accessToken || ticket.publicAccessRevokedAt) return null;
   if (ticket.publicAccessExpiresAt && ticket.publicAccessExpiresAt <= now()) return null;
   return credentialVerifierMatches(ticket.publicAccessTokenHash, accessToken, 'support-access') ? ticket : null;
 }
@@ -1448,6 +1483,7 @@ export function addRequesterSupportReply(store, reference, accessToken, body = {
     createdAt: now(),
   });
   ticket.status = 'open';
+  ticket.closedAt = null;
   ticket.updatedAt = now();
   protectSupportPrivatePayload(ticket, payload);
   return { ticket: publicTicket(ticket) };
@@ -1456,7 +1492,7 @@ export function addRequesterSupportReply(store, reference, accessToken, body = {
 export function adminTickets(store, status = null, options = {}) {
   normalizeAdminStore(store);
   return store.supportTickets
-    .filter(ticket => !status || ticket.status === status)
+    .filter(ticket => !isDeletedCase(ticket) && (!status || ticket.status === status))
     .slice()
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map(ticket => publicTicket(ticket, options));
@@ -1465,11 +1501,12 @@ export function adminTickets(store, status = null, options = {}) {
 export function updateSupportTicket(store, ticketId, patch = {}) {
   normalizeAdminStore(store);
   const ticket = store.supportTickets.find(item => item.ticketId === ticketId);
-  if (!ticket) return { error: 'Support ticket not found.' };
+  if (!ticket || isDeletedCase(ticket)) return { error: 'Support ticket not found.' };
   const previousStatus = ticket.status;
   if (patch.status !== undefined) {
     if (!VALID_TICKET_STATUSES.has(patch.status)) return { error: 'Invalid support ticket status.' };
     ticket.status = patch.status;
+    ticket.closedAt = ['resolved', 'closed'].includes(ticket.status) ? ticket.closedAt || now() : null;
   }
   if (patch.assignedAdminId !== undefined) ticket.assignedAdminId = patch.assignedAdminId ? String(patch.assignedAdminId) : null;
   ticket.updatedAt = now();
@@ -1479,7 +1516,7 @@ export function updateSupportTicket(store, ticketId, patch = {}) {
 export function addSupportNote(store, ticketId, admin, note, options = {}) {
   normalizeAdminStore(store);
   const ticket = store.supportTickets.find(item => item.ticketId === ticketId);
-  if (!ticket) return { error: 'Support ticket not found.' };
+  if (!ticket || isDeletedCase(ticket)) return { error: 'Support ticket not found.' };
   const text = safeString(note, 800);
   if (!text) return { error: 'Note cannot be empty.' };
   const payload = supportPrivatePayload(ticket);
@@ -1492,7 +1529,10 @@ export function addSupportNote(store, ticketId, admin, note, options = {}) {
     public: options.public === true,
     createdAt: now(),
   });
-  if (options.public === true && ticket.status !== 'closed') ticket.status = 'waiting_on_player';
+  if (options.public === true && ticket.status !== 'closed') {
+    ticket.status = 'waiting_on_player';
+    ticket.closedAt = null;
+  }
   ticket.updatedAt = now();
   protectSupportPrivatePayload(ticket, payload);
   return { ticket: publicTicket(ticket) };
@@ -1513,7 +1553,7 @@ export function adminMetrics(users, rooms, clubs, supportTickets) {
     users: users.size,
     activeRooms: rooms.size,
     clubs: clubs.size,
-    openTickets: supportTickets.filter(ticket => ticket.status !== 'resolved' && ticket.status !== 'closed').length,
+    openTickets: supportTickets.filter(isOpenSupportTicket).length,
     onlineUsers: null,
   };
 }

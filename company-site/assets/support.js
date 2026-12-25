@@ -54,11 +54,11 @@
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
+        referrerPolicy: 'no-referrer',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           product: source,
           source,
-          website: window.location.href,
           name: values.name,
           email: values.email,
           category: values.category,

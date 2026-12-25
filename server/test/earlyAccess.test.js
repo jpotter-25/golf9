@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createRetentionJob } from '../retentionJob.js';
 import {
   adminEarlyAccessSignups,
   applyEarlyAccessRetention,
@@ -57,6 +58,101 @@ function confirmedSignup(store, at = 1_000_000, body = signupBody()) {
   assert.equal(confirmed.ok, true);
   return { submitted, signup: confirmed.signup };
 }
+
+test('failed retention retries the same batch without overlapping or sending before commit', async () => {
+  const day = 86_400_000;
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const pending = submitEarlyAccessSignup(store, signupBody({ email: 'unused@example.com' }), { env, now: 2_000_000 });
+  let now = signup.consentRefreshedAt + 730 * day;
+  let resume;
+  const batches = [];
+  const notices = [];
+  const job = createRetentionJob({
+    store, env, clock: () => now, eraseLinked: () => 0,
+    persist: async batch => {
+      batches.push(batch);
+      if (batches.length === 1) {
+        await new Promise(resolve => { resume = resolve; });
+        throw new Error('simulated');
+      }
+    },
+    notify: message => notices.push(message.signup.signupId),
+  });
+  const first = job.run();
+  await job.run();
+  assert.equal(job.status().running, true);
+  assert.equal(batches.length, 1);
+  resume();
+  await first;
+  assert.deepEqual(job.status(), { retry: true, running: false, lastCompletedAt: null });
+  now += 59_999;
+  await job.run();
+  assert.equal(batches.length, 1);
+  assert.equal(notices.length, 0);
+  now++;
+  await job.run();
+  assert.deepEqual(batches[0].removedSignupIds, [pending.signup.signupId]);
+  assert.deepEqual(batches[0], batches[1]);
+  assert.deepEqual(notices, [signup.signupId]);
+  assert.deepEqual(job.status(), { retry: false, running: false, lastCompletedAt: now });
+  now += day - 1;
+  await job.run();
+  assert.equal(job.status().lastCompletedAt, now - day + 1);
+  now++;
+  await job.run();
+  assert.equal(job.status().lastCompletedAt, now);
+  assert.equal(notices.length, 1);
+});
+
+test('a delayed renewal is discarded after opt-out, token change or expiry', async () => {
+  for (const change of ['unsubscribe', 'token', 'expire']) {
+    const store = openStore();
+    const { signup } = confirmedSignup(store);
+    let now = signup.consentRefreshedAt + 730 * 86_400_000;
+    let sent = 0;
+    const job = createRetentionJob({
+      store, env, clock: () => now, eraseLinked: () => 0,
+      persist: async () => {
+        if (change === 'unsubscribe') signup.consentStatus = 'unsubscribed';
+        if (change === 'token') signup.confirmationTokenHash = 'replacement';
+        if (change === 'expire') now = signup.confirmationExpiresAt;
+      },
+      notify: () => { sent++; },
+    });
+    await job.run();
+    assert.equal(job.status().retry, false);
+    assert.equal(sent, 0);
+  }
+});
+
+test('opt-out invalidates earlier update links without preventing a fresh opt-in', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const update = submitEarlyAccessSignup(store, signupBody({ firstName: 'Pending' }), { env, now: 2_100_000 });
+  const token = decryptEarlyAccessContact(signup.contactEncrypted, env).manageToken;
+  unsubscribeEarlyAccess(store, token, { env, now: 2_101_000 });
+  assert.ok(confirmEarlyAccessSignup(store, update.confirmationToken, { env, now: 2_102_000 }).error);
+  assert.equal(signup.pendingContactEncrypted, '');
+  assert.equal(signup.consentStatus, 'unsubscribed');
+  const fresh = submitEarlyAccessSignup(store, signupBody(), { env, now: 3_200_000 });
+  assert.ok(confirmEarlyAccessSignup(store, fresh.confirmationToken, { env, now: 3_201_000 }).ok);
+});
+
+test('expired pending edits clear at the cutoff without losing the confirmed contact', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const contact = signup.contactEncrypted;
+  submitEarlyAccessSignup(store, signupBody({ firstName: 'Pending' }), { env, now: 2_100_000 });
+  const cutoff = signup.confirmationExpiresAt + 30 * 86_400_000;
+  assert.equal(applyEarlyAccessRetention(store, { env, now: cutoff - 1 }).changed, false);
+  assert.ok(signup.pendingContactEncrypted);
+  assert.equal(applyEarlyAccessRetention(store, { env, now: cutoff }).changed, true);
+  assert.equal(signup.pendingContactEncrypted, '');
+  assert.equal(signup.pendingManageTokenHash, '');
+  assert.equal(signup.consentStatus, 'confirmed');
+  assert.equal(signup.contactEncrypted, contact);
+});
 
 test('early-access contact data encrypts with authenticated encryption', () => {
   const encrypted = encryptEarlyAccessContact({ email: 'tester@example.com', firstName: 'Taylor' }, env);
@@ -245,6 +341,9 @@ test('exports neutralize spreadsheet formulas and retention erases or removes ex
   assert.deepEqual(store.signups[0].platforms, []);
   assert.deepEqual(store.signups[0].attribution, {});
   assert.deepEqual(store.signups[0].notes, []);
+  assert.ok(store.signups[0].consentHistory.some(event => event.type === 'confirmed'));
+  assert.ok(store.signups[0].consentHistory.every(event => !('ipHash' in event)));
+  assert.deepEqual(store.signups[0].confirmationSendHistory, []);
 
   const pending = submitEarlyAccessSignup(store, signupBody({ email: 'pending@example.com' }), { env, now: 5_000_000 });
   assert.equal(pending.signup.consentStatus, 'pending');

@@ -6,6 +6,7 @@
 
   async function request(path, options = {}) {
     const response = await fetch(path, {
+      referrerPolicy: 'no-referrer',
       ...options,
       headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     });
@@ -53,7 +54,6 @@
       const submit = form.querySelector('button[type="submit"]');
       setBusy(submit, true, 'Joining...');
       setStatus('');
-      const query = new URLSearchParams(window.location.search);
       try {
         await request('/early-access/signups', {
           method: 'POST',
@@ -65,11 +65,7 @@
             consent: values.get('consent') === 'on',
             ageConfirmed: values.get('ageConfirmed') === 'on',
             faxNumber__nb_ea_29: values.get('faxNumber__nb_ea_29'),
-            source: query.get('source') || 'website',
-            utmSource: query.get('utm_source'),
-            utmMedium: query.get('utm_medium'),
-            utmCampaign: query.get('utm_campaign'),
-            referrer: document.referrer,
+            source: 'website',
           }),
         });
         form.hidden = true;

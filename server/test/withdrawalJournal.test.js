@@ -18,7 +18,7 @@ function setup(t) {
   return { PRIVACY_JOURNAL_DIR: dir, PRIVACY_OLDEST_BACKUP_DAYS: '89', SERVER_TOKEN_SECRET: 'fixture' };
 }
 
-test('missing mount pauses evidence, retry saves only keyed references, even an enforcement flag cannot expire evidence', t => {
+test('missing mount pauses evidence, retry saves only keyed references, expiry respects backup age + 7d', t => {
   const env = setup(t);
   const dir = env.PRIVACY_JOURNAL_DIR;
   Object.assign(env, { PRIVACY_RETENTION_MODE: 'enforce', PRIVACY_JOURNAL_PRUNE: '1', PRIVACY_BACKUP_FLOOR_UTC: '2027-01-10' });
@@ -36,7 +36,15 @@ test('missing mount pauses evidence, retry saves only keyed references, even an 
   journal.maintain(at + 96 * 86400000);
   assert.equal(journal.read().length, 1);
   journal.maintain(at + 97 * 86400000);
-  assert.deepEqual(journal.read(), rows);
+  assert.deepEqual(journal.read(), []);
+});
+
+test('a missing hosted journal key reports a hold without blocking the primary opt-out', t => {
+  const env = { ...setup(t), NODE_ENV: 'production', SERVER_TOKEN_SECRET: '' };
+  const journal = createWithdrawalJournal(env);
+  assert.doesNotThrow(() => journal.record('withdrawal', 'synthetic-signup', Date.now()));
+  assert.equal(journal.status(), 'Review required');
+  assert.deepEqual(readdirSync(env.PRIVACY_JOURNAL_DIR), []);
 });
 
 test('a readable witness cannot mask a read-only mount after restart', t => {
@@ -46,7 +54,7 @@ test('a readable witness cannot mask a read-only mount after restart', t => {
   const initial = createWithdrawalJournal(env);
   initial.record('signup', 'synthetic', at);
   initial.maintain(at);
-  assert.equal(initial.status(), 'Backup hold');
+  assert.equal(initial.status(), 'Configured');
   const restarted = createWithdrawalJournal(env);
   assert.equal(restarted.read().length, 1);
   const writes = t.mock.method(fs, 'writeFileSync', () => { throw new Error('Read only'); });
@@ -54,7 +62,7 @@ test('a readable witness cannot mask a read-only mount after restart', t => {
   assert.equal(restarted.status(), 'Review required');
   writes.mock.restore();
   restarted.maintain(at);
-  assert.equal(restarted.status(), 'Backup hold');
+  assert.equal(restarted.status(), 'Configured');
   assert.deepEqual(restarted.read(), initial.read());
 });
 
@@ -73,9 +81,9 @@ test('unbounded snapshots, report mode and missing approval retain the journal a
   for (const [floor, mode, prune, expected] of [
     [undefined, 'enforce', '1', 'Backup hold'],
     ['2030-01-01', 'enforce', '1', 'Backup hold'],
-    ['2026-08-06', 'enforce', '1', 'Backup hold'],
-    ['2027-11-01', 'report', '1', 'Backup hold'],
-    ['2027-11-01', 'enforce', undefined, 'Backup hold'],
+    ['2026-08-06', 'enforce', '1', 'Configured'],
+    ['2027-11-01', 'report', '1', 'Configured'],
+    ['2027-11-01', 'enforce', undefined, 'Configured'],
   ]) {
     const reader = createWithdrawalJournal({ ...settings, PRIVACY_BACKUP_FLOOR_UTC: floor,
       PRIVACY_RETENTION_MODE: mode, PRIVACY_JOURNAL_PRUNE: prune });

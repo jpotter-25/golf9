@@ -2,8 +2,6 @@
 // Purpose: Authoritative Nine Below API + Socket.IO server for auth, rooms, and online game state.
 
 import crypto from 'crypto';
-import { mountedJournal, createWithdrawalJournal } from './withdrawalJournal.js';
-import { retentionReport } from './retentionReport.js';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -140,6 +138,7 @@ import {
   publicClubProfile as buildPublicClubProfile,
   publicClubSummary as buildPublicClubSummary,
   purchaseClubPrestige,
+  eraseClubAnnouncements,
   setClubTreasuryGoal,
   syncClubRewards,
 } from './clubs.js';
@@ -170,6 +169,9 @@ import {
   createInviteCode,
   createPublicSupportTicket,
   createSupportTicket,
+  erasePlayerSupportTickets,
+  eraseSignupFeedback,
+  isOpenSupportTicket,
   disableInviteCode,
   ensureBootstrapAdmin,
   adminHasPermission,
@@ -246,7 +248,6 @@ import {
 import {
   adminEarlyAccessCampaigns,
   adminEarlyAccessSignups,
-  applyEarlyAccessRetention,
   cancelEarlyAccessCampaign,
   claimEarlyAccessDelivery,
   completeEarlyAccessDelivery,
@@ -278,6 +279,10 @@ import {
   updateEarlyAccessSignup,
   validateEarlyAccessFeedback,
 } from './earlyAccess.js';
+import { createRetentionJob } from './retentionJob.js';
+import { expireRoomChat } from './privacyRetention.js';
+import { retentionReport } from './retentionReport.js';
+import { createWithdrawalJournal, mountedJournal } from './withdrawalJournal.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA_DIR = path.join(__dirname, 'data');
@@ -413,7 +418,7 @@ const DEFAULT_NOTIFICATION_CONFIG = {
     turn: {
       enabled: true,
       title: 'Your turn in Nine Below',
-      body: 'Room {roomCode} is waiting on you.',
+      body: 'Your table is waiting.',
     },
     dailyBonus: {
       enabled: true,
@@ -423,17 +428,17 @@ const DEFAULT_NOTIFICATION_CONFIG = {
     roomInvite: {
       enabled: true,
       title: 'Game invite',
-      body: '{fromDisplayName} invited you to room {roomCode}.',
+      body: 'A player invited you to a table. Open the game to join.',
     },
     friendRequest: {
       enabled: true,
       title: 'New friend request',
-      body: '{fromDisplayName} wants to connect on Nine Below.',
+      body: 'Open Nine Below to see your friend request.',
     },
     mail: {
       enabled: true,
       title: 'New Nine Below mail',
-      body: '{title}',
+      body: 'Open the game to read your message.',
     },
   },
   custom: {
@@ -512,11 +517,17 @@ app.use((req, res, next) => {
   return next();
 });
 
+// Short-lived per-process bucket keys; never persist the network address.
+const bucketSecret = crypto.randomBytes(32);
+function requestBucket(req) {
+  return crypto.createHmac('sha256', bucketSecret)
+    .update(req.ip || req.socket?.remoteAddress || 'unknown').digest('hex');
+}
 const adminRequestWindow = new Map();
 app.use('/admin/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, private');
   res.setHeader('Pragma', 'no-cache');
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const bucket = `${ip}:${Math.floor(Date.now() / 60000)}`;
   const count = (adminRequestWindow.get(bucket) || 0) + 1;
   adminRequestWindow.set(bucket, count);
@@ -543,7 +554,7 @@ const accountDeletionRequestWindow = new Map();
 function accountDeletionRateLimit(req, res, next) {
   const now = Date.now();
   const currentWindow = Math.floor(now / (10 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const accountKey = persistentCredentialVerifier(String(req.body?.displayName || '').trim().toLowerCase(), 'account-deletion-rate').slice(-24);
   const buckets = [`ip:${ip}:${currentWindow}`, `account:${accountKey}:${currentWindow}`];
   const count = Math.max(...buckets.map(bucket => (accountDeletionRequestWindow.get(bucket) || 0) + 1));
@@ -565,7 +576,7 @@ const publicSupportRequestWindow = new Map();
 function publicSupportRateLimit(req, res, next) {
   const now = Date.now();
   const currentWindow = Math.floor(now / (15 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const bucket = `${ip}:${currentWindow}`;
   const count = (publicSupportRequestWindow.get(bucket) || 0) + 1;
   publicSupportRequestWindow.set(bucket, count);
@@ -585,7 +596,7 @@ function publicSupportRateLimit(req, res, next) {
 const earlyAccessRequestWindow = new Map();
 function earlyAccessRateLimit(req, res, next) {
   const currentWindow = Math.floor(Date.now() / (15 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const bucket = `${req.path}:${ip}:${currentWindow}`;
   const count = (earlyAccessRequestWindow.get(bucket) || 0) + 1;
   earlyAccessRequestWindow.set(bucket, count);
@@ -601,7 +612,7 @@ function earlyAccessRateLimit(req, res, next) {
 const playerLoginRequestWindow = new Map();
 function playerLoginRateLimit(req, res, next) {
   const currentWindow = Math.floor(Date.now() / (15 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const accountKey = crypto.createHash('sha256')
     .update(String(req.body?.displayName || '').trim().toLowerCase())
     .digest('hex')
@@ -637,14 +648,14 @@ function boundedRequestLimit(window, keys, maximum, currentWindow, res, message)
 
 function signupRateLimit(req, res, next) {
   const currentWindow = Math.floor(Date.now() / (15 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   if (!boundedRequestLimit(signupRequestWindow, [`ip:${ip}`], 8, currentWindow, res, 'Too many signup attempts. Wait a few minutes and try again.')) return;
   next();
 }
 
 function socialAuthRateLimit(req, res, next) {
   const currentWindow = Math.floor(Date.now() / (15 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const userId = req.auth?.user?.userId || 'anonymous';
   if (!boundedRequestLimit(socialAuthRequestWindow, [`ip:${ip}`, `user:${userId}`], 20, currentWindow, res, 'Too many social authentication attempts. Wait a few minutes and try again.')) return;
   next();
@@ -652,7 +663,7 @@ function socialAuthRateLimit(req, res, next) {
 
 function authenticatedSupportRateLimit(req, res, next) {
   const currentWindow = Math.floor(Date.now() / (60 * 60 * 1000));
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = requestBucket(req);
   const userId = req.auth?.user?.userId || 'anonymous';
   if (!boundedRequestLimit(supportSubmissionWindow, [`ip:${ip}`, `user:${userId}`], 12, currentWindow, res, 'Too many support submissions. Try again later.')) return;
   next();
@@ -692,7 +703,7 @@ const mailEntries = [];
 /** @type {Array<any>} */
 const accountDeletionRequests = [];
 const providerTransactions = [];
-const providerAuth = createProviderAuth({ records: providerTransactions, save: persistProviderState });
+const providerAuth = createProviderAuth({ records: providerTransactions, save: persistCriticalState });
 /** @type {Map<string, number>} */
 const clubChatRate = new Map();
 const competitiveStore = normalizeCompetitiveConfigStore({});
@@ -728,42 +739,24 @@ let lastDailyPushScanAt = 0;
 let storeMigrationPending = false;
 let earlyAccessDeliveryRunning = false;
 let lastEarlyAccessDeliveryAt = 0;
-let lastEarlyAccessRetentionAt = 0;
 const withdrawalJournal = process.env.RAILWAY_SERVICE_ID ? mountedJournal() : createWithdrawalJournal();
-let privacySummary = null;
 let nextJournalCheck = 0;
-let nextPrivacyReport = 0;
+let lastPrivacyReport = null;
 let firstSaveAt = null;
 let verifiedSave = false;
-
-function observePrivacy(now) {
-  if (now >= nextJournalCheck) {
-    withdrawalJournal.maintain();
-    nextJournalCheck = now + (withdrawalJournal.status() === 'Review required' ? 60_000 : 3_600_000);
-  }
-  if (now >= nextPrivacyReport) {
-    try {
-      privacySummary = retentionReport({
-        admin: adminStore, early: earlyAccessStore, users, clubs, results, mail: mailEntries,
-        season: rankedSeason, seasons: competitiveStore.seasons,
-        transactions: providerTransactions, deletionRequests: accountDeletionRequests, events: operationalHealthEvents,
-      }, now);
-    } catch {
-      privacySummary = { mode: 'blocked' };
-    }
-    nextPrivacyReport = now + 86_400_000;
-    console.log('[privacy] ' + JSON.stringify({ ...privacySummary, journal: withdrawalJournal.status(),
-      continuity: withdrawalJournal.continuity() }));
-  }
-  if (!verifiedSave && postgresStore) {
-    const status = postgresStore.runtimeStatus();
-    firstSaveAt ??= status.lastSuccessfulSaveAt;
-    if (firstSaveAt && status.lastSuccessfulSaveAt > firstSaveAt && !status.lastSaveErrorCode) {
-      verifiedSave = true;
-      console.log('[persistence] successive queued saves verified.');
-    }
-  }
-}
+const retentionJob = createRetentionJob({
+  journal: withdrawalJournal,
+  store: earlyAccessStore,
+  // Extended retention is diagnostic only, even if an enforcement flag is set.
+  sweep: at => ({ summary: retentionReport({
+    admin: adminStore, early: earlyAccessStore, users, clubs, results, mail: mailEntries,
+    season: rankedSeason, seasons: competitiveStore.seasons,
+    transactions: providerTransactions, deletionRequests: accountDeletionRequests, events: operationalHealthEvents,
+  }, at) }),
+  eraseLinked: eraseLinkedEarlyAccessFeedback,
+  persist: persistCriticalState,
+  notify: message => queueSupportEmail('Early-access reconfirmation email', () => sendEarlyAccessConfirmation(message)),
+});
 
 function handleFatalPersistenceSaveError(error) {
   if (fatalPersistenceExitScheduled || !['STALE_STATE_WRITE', 'WRITER_SESSION_LOST'].includes(error?.code)) return;
@@ -1004,7 +997,7 @@ function normalizeAuthProviders(user) {
       linkedAt: Number(item.linkedAt || Date.now()) || Date.now(),
       lastLoginAt: Number(item.lastLoginAt || item.linkedAt || Date.now()) || Date.now(),
       ...(provider === 'apple' && item.appleGrantsEncrypted ? { appleGrantsEncrypted: item.appleGrantsEncrypted } : {}),
-      ...(provider === 'apple' && item.contactEncrypted ? { contactEncrypted: item.contactEncrypted } : {}),
+      ...(item.contactEncrypted ? { contactEncrypted: item.contactEncrypted } : {}),
     };
   }
   return user.authProviders;
@@ -1066,10 +1059,16 @@ function normalizeNotificationConfig(input = {}) {
   next.enabled = source.enabled !== false;
   for (const key of PUSH_TEMPLATE_KEYS) {
     const patch = source.types?.[key] || {};
+    // Also migrate saved templates: never interpolate account or game details on lock screens.
+    function publicText(field, limit) {
+      const value = cleanPushText(patch[field], limit);
+      const literal = key === 'dailyBonus' ? value.replaceAll('{reward}', '') : value;
+      return !value || /[{}]/.test(literal) ? next.types[key][field] : value;
+    }
     next.types[key] = {
       enabled: patch.enabled !== false,
-      title: cleanPushText(patch.title || next.types[key].title, 80) || next.types[key].title,
-      body: cleanPushText(patch.body || next.types[key].body, 180) || next.types[key].body,
+      title: publicText('title', 80),
+      body: publicText('body', 180),
     };
   }
   next.custom = { enabled: source.custom?.enabled !== false };
@@ -1266,24 +1265,7 @@ function protectEarlyAccessFeedbackTicket(ticket, signupId) {
 }
 
 function eraseLinkedEarlyAccessFeedback(signupIds, at = Date.now()) {
-  const targets = new Set((signupIds || []).map(String).filter(Boolean));
-  if (!targets.size) return 0;
-  let erased = 0;
-  for (const ticket of adminStore.supportTickets) {
-    if (!targets.has(String(ticket.earlyAccessSignupId || ''))) continue;
-    ticket.displayName = 'Erased early-access participant';
-    ticket.contactName = 'Erased early-access participant';
-    ticket.contactEmail = '';
-    ticket.website = '';
-    ticket.message = 'Early-access feedback removed under the participant erasure policy.';
-    ticket.protectedPayloadEncrypted = '';
-    ticket.publicAccessTokenHash = null;
-    ticket.notes = [];
-    ticket.status = 'closed';
-    ticket.updatedAt = at;
-    erased += 1;
-  }
-  return erased;
+  return eraseSignupFeedback(adminStore, signupIds, at);
 }
 
 function isRecoveryMailbox(email) {
@@ -1367,21 +1349,6 @@ function earlyAccessCampaignEmailStatus() {
     security,
     emailsPerMinute: EARLY_ACCESS_EMAILS_PER_MINUTE,
   };
-}
-
-function earlyAccessIpHash(req) {
-  const key = String(process.env.EARLY_ACCESS_TOKEN_SECRET || 'nine-below-local-early-access-ip');
-  return crypto.createHmac('sha256', key).update(String(req.ip || req.socket?.remoteAddress || '')).digest('hex');
-}
-
-function earlyAccessReferrerHost(req, body = {}) {
-  const raw = String(body.referrer || req.headers.referer || '').trim();
-  if (!raw) return '';
-  try {
-    return new URL(raw).host;
-  } catch {
-    return '';
-  }
 }
 
 function earlyAccessHoneypotFilled(body = {}) {
@@ -1514,7 +1481,8 @@ async function sendSupportRequesterUpdate(ticket, message, status = null) {
 }
 
 function renderPushTemplate(template, data = {}) {
-  return cleanPushText(template, 220).replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, key) => cleanPushText(data[key], 80));
+  const reward = /^\d+$/.test(data.reward) ? String(data.reward) : '';
+  return cleanPushText(template, 220).replaceAll('{reward}', reward);
 }
 
 function normalizePushNotifications(user) {
@@ -1538,9 +1506,16 @@ function normalizePushNotifications(user) {
       updatedAt: Number(raw?.updatedAt || raw?.createdAt || Date.now()) || Date.now(),
     });
   }
+  const lastKeys = {};
+  for (const type of [...PUSH_TEMPLATE_KEYS, 'autoplay', 'custom']) {
+    const value = existing.lastKeys?.[type];
+    if (typeof value === 'string' && value) {
+      lastKeys[type] = normalizeCredentialVerifier(value, 'push-dedupe:' + type);
+    }
+  }
   user.pushNotifications = {
     tokens: tokens.slice(0, MAX_PUSH_TOKENS_PER_USER),
-    lastKeys: existing.lastKeys && typeof existing.lastKeys === 'object' ? existing.lastKeys : {},
+    lastKeys,
   };
   delete user.pushTokens;
   return user.pushNotifications;
@@ -1620,7 +1595,7 @@ async function sendQueuedPush(user, payload) {
     sound: 'default',
     title: payload.title,
     body: payload.body,
-    data: payload.data || {},
+    data: { type: payload.type },
     priority: 'high',
     channelId: 'game-alerts',
   }));
@@ -1639,8 +1614,10 @@ function queuePushToUser(userId, payload) {
   if (!push.tokens.length) return false;
   const keyName = payload.keyName || payload.type || 'notification';
   if (payload.dedupeKey) {
-    if (push.lastKeys[keyName] === payload.dedupeKey) return false;
-    push.lastKeys[keyName] = payload.dedupeKey;
+    const previous = push.lastKeys[keyName];
+    const digest = persistentCredentialVerifier(payload.dedupeKey, 'push-dedupe:' + keyName);
+    push.lastKeys[keyName] = digest;
+    if (previous === digest) return false;
   }
   sendQueuedPush(user, payload).catch(() => {
     pushReceipts.sendFailed();
@@ -1662,7 +1639,7 @@ function queueConfiguredPushToUser(userId, type, payload = {}) {
   });
 }
 
-function queueAdminCustomPush({ title, body, targetUserId = null, data = {} } = {}) {
+function queueAdminCustomPush({ title, body, targetUserId = null } = {}) {
   const config = notificationConfig();
   if (!config.enabled || !config.custom.enabled) return { queued: 0, targetedUsers: 0 };
   const safeTitle = cleanPushText(title, 80);
@@ -1677,7 +1654,6 @@ function queueAdminCustomPush({ title, body, targetUserId = null, data = {} } = 
       dedupeKey: `custom:${Date.now()}:${crypto.randomUUID()}:${user.userId}`,
       title: safeTitle,
       body: safeBody,
-      data: { type: 'custom', ...data },
     })) queued += 1;
   }
   return { queued, targetedUsers: targets.length };
@@ -1775,6 +1751,7 @@ function applyStoreState(parsed = {}) {
     admins: parsed.admins || [],
     adminSessions: parsed.adminSessions || [],
     adminAudit: parsed.adminAudit || [],
+    auditAnchor: parsed.auditAnchor || '',
     adminRecoveryRequests: parsed.adminRecoveryRequests || [],
     supportTickets: parsed.supportTickets || [],
     bans: parsed.bans || [],
@@ -1845,6 +1822,7 @@ function storeSnapshot() {
     admins: adminStore.admins,
     adminSessions: adminStore.adminSessions,
     adminAudit: adminStore.adminAudit,
+    auditAnchor: adminStore.auditAnchor || '',
     adminRecoveryRequests: adminStore.adminRecoveryRequests,
     supportTickets: adminStore.supportTickets,
     bans: adminStore.bans,
@@ -1910,11 +1888,11 @@ function persistRecoveryCodes(adminId, hashes) {
   writeLocalSnapshot(stagedSnapshot());
 }
 
-async function persistProviderState() {
+async function persistCriticalState(retention = null) {
   if (postgresStore) {
     const staleWriter = postgresStore.runtimeStatus().lastSaveErrorCode === 'STALE_STATE_WRITE';
     if (!persistenceWriterReady || staleWriter) throw new Error('Sign-in storage is temporarily unavailable.');
-    await postgresStore.saveCritical(storeSnapshot);
+    await postgresStore.saveCritical(storeSnapshot, null, retention);
   } else saveStore();
 }
 
@@ -1988,7 +1966,9 @@ function verifiedDeletionEmails(user) {
   normalizeAuthProviders(user);
   return [...new Set(
     Object.values(user.authProviders || {})
-      .map(link => link.provider === 'apple' ? decryptEarlyAccessContact(link.contactEncrypted) || {} : link)
+      // Previously saved Google and Facebook links have no encrypted field.
+      .map(link => link.contactEncrypted || link.provider === 'apple'
+        ? decryptEarlyAccessContact(link.contactEncrypted) || {} : link)
       .filter(link => link?.emailVerified && link?.email)
       .map(link => String(link.email).trim().toLowerCase())
       .filter(Boolean)
@@ -2058,13 +2038,6 @@ function anonymizeClubUserReferences(club, userId, deletedUserId) {
     ));
   }
   if (club.treasuryGoal?.createdBy === userId) club.treasuryGoal.createdBy = deletedUserId;
-  if (Array.isArray(club.announcements)) {
-    club.announcements = club.announcements.map(item => ({
-      ...item,
-      ...(item?.userId === userId ? { userId: deletedUserId, displayName: 'Deleted Player' } : {}),
-      ...(item?.authorUserId === userId ? { authorUserId: deletedUserId, authorName: 'Deleted Player' } : {}),
-    }));
-  }
   const contributors = club.events?.active?.contributors;
   if (contributors && Object.prototype.hasOwnProperty.call(contributors, userId)) {
     contributors[deletedUserId] = (Number(contributors[deletedUserId]) || 0) + (Number(contributors[userId]) || 0);
@@ -2088,16 +2061,7 @@ function anonymizeDeletedUserHistory(userId, deletedUserId) {
     ));
   }
 
-  for (const ticket of adminStore.supportTickets || []) {
-    if (ticket.userId !== userId) continue;
-    ticket.userId = deletedUserId;
-    ticket.displayName = 'Deleted Player';
-    ticket.contactName = 'Deleted Player';
-    ticket.contactEmail = '';
-    ticket.deviceHash = '';
-    ticket.publicAccessTokenHash = '';
-    ticket.updatedAt = Date.now();
-  }
+  erasePlayerSupportTickets(adminStore, userId);
 
   for (const ban of adminStore.bans || []) {
     if (ban.userId === userId) ban.userId = deletedUserId;
@@ -2133,6 +2097,11 @@ function removeDeletedUserRooms(userId) {
     };
   }
   for (const [code, room] of rooms) {
+    // A former participant may still appear in a waiting room's chat.
+    if (room.chat?.length) {
+      room.chat = room.chat.filter(message => message.userId !== userId && message.targetUserId !== userId);
+    }
+    room.chatRate?.delete(userId);
     if (!(room.players || []).some(player => player.userId === userId)) continue;
     cancelRoomCountdown(room);
     cancelAllAutoplaySchedules(room);
@@ -2172,9 +2141,20 @@ async function deletePlayerAccount(user, req, source = 'authenticated') {
   revokeUserSessions(userId);
   rankedQueue.delete(userId);
   removeDeletedUserSocialReferences(userId);
-  for (const club of clubs.values()) anonymizeClubUserReferences(club, userId, deletedUserId);
+  const updatedClubs = [];
+  for (const club of clubs.values()) {
+    anonymizeClubUserReferences(club, userId, deletedUserId);
+    if (eraseClubAnnouncements(club, userId)) updatedClubs.push(club.clubId);
+  }
   reconcileClubMemberships();
   anonymizeDeletedUserHistory(userId, deletedUserId);
+  // Signup consent is independent. Sever only an exact activation link.
+  for (const signup of earlyAccessStore.signups) {
+    if (signup.activatedUserId !== userId) continue;
+    signup.activatedUserId = null;
+    signup.activatedAt = null;
+    signup.updatedAt = Math.max(Date.now(), Number(signup.updatedAt) || 0);
+  }
 
   for (let index = mailEntries.length - 1; index >= 0; index -= 1) {
     if (mailEntries[index]?.recipientUserId === userId) mailEntries.splice(index, 1);
@@ -2198,7 +2178,8 @@ async function deletePlayerAccount(user, req, source = 'authenticated') {
   );
   disconnectDeletedUser(userId);
   saveStore();
-  await persistProviderState();
+  await persistCriticalState();
+  for (const clubId of updatedClubs) emitClubUpdate(clubId);
   return { ok: true };
 }
 
@@ -2220,16 +2201,6 @@ function validateNewDisplayName(displayName, existingUserId = null) {
   return { displayName: clean };
 }
 
-function suggestedSocialDisplayName(profile) {
-  if (profile.provider === 'apple') return 'ApplePlayer';
-  const base = String(profile.displayName || profile.email?.split('@')[0] || `${providerLabel(profile.provider)} Player`)
-    .replace(/\s+/g, '')
-    .replace(/[^A-Za-z0-9_-]/g, '')
-    .trim()
-    .slice(0, PLAYER_NAME_MAX_LENGTH);
-  return base.length >= PLAYER_NAME_MIN_LENGTH ? base : `${providerLabel(profile.provider)}Player`.slice(0, PLAYER_NAME_MAX_LENGTH);
-}
-
 function findUserByProvider(provider, providerUserId) {
   for (const user of users.values()) {
     normalizeAuthProviders(user);
@@ -2238,22 +2209,26 @@ function findUserByProvider(provider, providerUserId) {
   return null;
 }
 
+function storeVerifiedContact(link, profile) {
+  const email = String(profile.email || '').trim().toLowerCase();
+  if (!email || profile.emailVerified !== true) return;
+  link.contactEncrypted = encryptEarlyAccessContact({ email, emailVerified: true });
+  link.email = '';
+  link.emailVerified = false;
+}
+
 function socialLinkFromProfile(profile, now = Date.now()) {
   const link = {
     provider: profile.provider,
     providerUserId: profile.providerUserId,
-    email: String(profile.email || '').trim().toLowerCase(),
-    emailVerified: !!profile.emailVerified,
-    displayName: String(profile.displayName || '').trim(),
+    email: '',
+    emailVerified: false,
+    displayName: '',
     linkedAt: now,
     lastLoginAt: now,
   };
   providerAuth.attachAppleGrant(link, profile);
-  if (profile.provider === 'apple') {
-    link.contactEncrypted = encryptEarlyAccessContact({ email: link.email, emailVerified: link.emailVerified });
-    link.email = '';
-    link.displayName = '';
-  }
+  storeVerifiedContact(link, profile);
   return link;
 }
 
@@ -2292,8 +2267,8 @@ async function verifyGoogleProfile(body = {}) {
     provider: 'google',
     providerUserId: String(payload.sub),
     email: String(payload.email || '').trim().toLowerCase(),
-    emailVerified: !!payload.email_verified,
-    displayName: String(payload.name || payload.given_name || '').trim(),
+    emailVerified: payload.email_verified === true || payload.email_verified === 'true',
+    displayName: '',
   };
 }
 
@@ -2313,18 +2288,13 @@ async function verifyFacebookProfile(body = {}) {
   if (!debugRes.ok || !data.is_valid || String(data.app_id || '') !== FACEBOOK_APP_ID || !data.user_id) {
     throw new Error('Facebook login token is invalid.');
   }
-  const profileUrl = new URL('https://graph.facebook.com/me');
-  profileUrl.searchParams.set('fields', 'id,name,email');
-  profileUrl.searchParams.set('access_token', accessToken);
-  const profileRes = await fetch(profileUrl, { signal: AbortSignal.timeout(10_000) });
-  const profile = await profileRes.json().catch(() => ({}));
-  if (!profileRes.ok || String(profile.id || '') !== String(data.user_id)) throw new Error('Facebook profile lookup failed.');
+  // The validated token already identifies the app-scoped user.
   return {
     provider: 'facebook',
-    providerUserId: String(profile.id),
-    email: String(profile.email || '').trim().toLowerCase(),
-    emailVerified: !!profile.email,
-    displayName: String(profile.name || '').trim(),
+    providerUserId: String(data.user_id),
+    email: '',
+    emailVerified: false,
+    displayName: '',
   };
 }
 
@@ -3010,6 +2980,7 @@ function findUserByIdentifier(value) {
 }
 
 function publicChatHistory(room) {
+  expireRoomChat(room, Date.now());
   return [...(room.chat || [])];
 }
 
@@ -3167,6 +3138,8 @@ function createSession(userId) {
   const storedToken = persistentCredentialVerifier(token, 'player-session');
   const session = { token: storedToken, userId, expiresAt: Date.now() + SESSION_TTL_MS, authenticatedAt: Date.now() };
   sessions.set(storedToken, session);
+  const user = users.get(userId);
+  if (user) user.lastAuthenticatedAt = session.authenticatedAt;
   saveStore();
   return { ...session, token };
 }
@@ -3199,6 +3172,10 @@ function authenticateToken(token) {
     return null;
   }
   const user = users.get(session.userId);
+  if (user && (!user.lastAuthenticatedAt || Date.now() - user.lastAuthenticatedAt >= 86_400_000)) {
+    user.lastAuthenticatedAt = Date.now();
+    saveStore();
+  }
   return user ? { session, user } : null;
 }
 
@@ -3395,20 +3372,9 @@ function maybeSendTurnPush(room) {
   const connected = room.connected?.get(activePlayer.userId) || false;
   if (foreground || (foreground == null && connected)) return;
   const key = `${room.code}:${game.round}:${game.turnSerial || 0}:${activePlayer.userId}`;
-  const roomPlayer = room.players.find(player => player.userId === activePlayer.userId);
   queueConfiguredPushToUser(activePlayer.userId, 'turn', {
     keyName: 'turn',
     dedupeKey: key,
-    templateData: {
-      roomCode: room.code,
-      displayName: roomPlayer?.displayName || activePlayer.displayName || '',
-    },
-    data: {
-      type: 'turn',
-      roomCode: room.code,
-      roomId: game.id,
-      displayName: roomPlayer?.displayName || activePlayer.displayName || '',
-    },
   });
 }
 
@@ -3424,10 +3390,6 @@ function queueDailyBonusPushes(now = Date.now()) {
       keyName: 'dailyBonus',
       dedupeKey: dayKey,
       templateData: {
-        reward: String(bonus.reward),
-      },
-      data: {
-        type: 'dailyBonus',
         reward: String(bonus.reward),
       },
     });
@@ -3643,7 +3605,6 @@ function recordRoomMissedWindow(room, userId, phase) {
       dedupeKey: `${room.code}:${key}`,
       title: 'Autoplay is active',
       body: 'Nine Below is playing for you. Tap to take back control.',
-      data: { type: 'autoplay', roomCode: room.code, roomId: room.game?.id },
     });
   }
   return true;
@@ -4405,6 +4366,11 @@ function recordCompletedGame(room) {
     completedAt,
     roomCode: room.code,
     matchType,
+    ...(matchType === 'ranked' && {
+      seasonId: room.ranked?.seasonId || rankedSeason.id,
+      seasonEndsAt: room.ranked?.seasonId && room.ranked.seasonId !== rankedSeason.id
+        ? competitiveStore.seasons?.find(s => s.id === room.ranked.seasonId)?.endsAt : rankedSeason.endsAt,
+    }),
     mode: 'online',
     round: room.game.round,
     totalRounds: room.game.totalRounds,
@@ -4510,7 +4476,7 @@ function recordCompletedGame(room) {
   saveStore();
 }
 
-const LEGAL_CONTACT_EMAIL = process.env.LEGAL_CONTACT_EMAIL || 'app-developer@potterwell.com';
+const LEGAL_CONTACT_EMAIL = process.env.LEGAL_CONTACT_EMAIL || 'support@potterwell.com';
 const LEGAL_EFFECTIVE_DATE = 'August 18, 2026';
 
 function escapeHtml(value) {
@@ -4599,7 +4565,7 @@ function legalPage(title, sections, canonicalPath) {
       <header>
         <div class="eyebrow">Nine Below by Potterwell</div>
         <h1>${escapeHtml(title)}</h1>
-        <p class="muted">Effective date: ${LEGAL_EFFECTIVE_DATE}</p>
+        <p class="muted">Effective date: ${LEGAL_EFFECTIVE_DATE}${canonicalPath === '/privacy' ? ' · Last updated: December 25, 2026' : ''}</p>
       </header>
       <div class="panel">
         ${content}
@@ -4704,14 +4670,16 @@ app.get('/privacy', (_req, res) => sendLegalPage(res, 'Privacy Policy', [
     title: 'What Nine Below Collects',
     body: [
       'Nine Below collects the information needed to run the game, protect accounts, and keep online matches working. This can include your display name, generated user ID, password hash for direct sign-in, linked Google, Facebook, or Apple account identifiers, invite or tester status, friends, clubs, gameplay history, scores, rankings, virtual currency, cosmetics, chat messages, support requests, and moderation records.',
-      'We may also collect basic technical information such as IP address, device or browser details, server logs, crash details, notification push tokens, notification preferences, and connection events so we can secure the service, send requested game alerts, and troubleshoot bugs.',
+      'When signed in, Solo and Pass &amp; Play results can sync automatically when you reconnect. Scores and player labels may be sent with the result. Use nicknames rather than real names. New Pass &amp; Play results use generic guest labels in server history.',
+      'We may also collect IP addresses, device or browser details, installation identifiers, server logs, crash details, notification push tokens, notification preferences and connection events to secure the service and troubleshoot bugs. If you turn on alerts, we use Expo and the platform delivery service (Apple or Firebase) to send them. Turn alerts can be switched off in Settings on each device.',
     ],
   },
   {
     title: 'How We Use Information',
     body: [
+      'Login and notification services can process network addresses, device and installation identifiers, app interactions and diagnostics to operate, analyze and protect their services. Some components initialize even before you sign in. Google may estimate your general location from your IP address for fraud prevention. Nine Below does not request your GPS location. Sign-in options depend on your app version and configuration. We support Apple and Google sign-in and can also offer Facebook on Android.',
       'We use this information to create and secure accounts, verify Google, Facebook, and Apple sign-ins, match players into rooms, run games, save progress, show leaderboards and profiles, operate chat and social features, send enabled push notifications, provide support, prevent abuse, and improve Nine Below.',
-      'Google, Facebook, and Apple login are used only to verify your identity and link your Nine Below account. Nine Below does not receive your provider password. Apple can supply a private relay email instead of your personal email. Apple email information and authorization grants are encrypted in storage, and Apple authorization is revoked when your Nine Below account is deleted. Short-lived sign-in transactions expire after ten minutes. Facebook on iOS uses Limited Login without advertising tracking or Graph API access.',
+      'When you choose a supported sign-in provider, we use your provider account ID to sign you in or link your account. We do not receive your provider password. We may keep a verified email for account recovery. Apple can supply a private relay address. Apple email information and authorization grants are encrypted in storage. We request revocation of stored Apple grants when deleting your account. Short-lived sign-in transactions expire after ten minutes. We verify Facebook sign-in on Android with your app-specific ID, without fetching your profile name or email from Facebook.',
     ],
   },
   {
@@ -4732,9 +4700,11 @@ app.get('/privacy', (_req, res) => sendLegalPage(res, 'Privacy Policy', [
     title: 'Retention And Deletion',
     body: [
       'We keep account and gameplay information while your account is active or as needed to operate Nine Below, resolve disputes, prevent abuse, and satisfy legal or store-platform requirements. While signed in to Nine Below, you can delete your account under <strong>Settings &gt; Account and sign-in &gt; Delete My Account</strong>.',
-      'If you no longer have access to the app, use the secure <a href="/account/delete">account deletion web fallback</a>. It verifies account ownership and completes deletion without requiring a manual email request.',
-      'When an account is deleted, we will delete or anonymize personal account data where reasonably possible. Some records may be kept if needed for security, fraud prevention, legal compliance, or completed transaction/history integrity.',
-      'Unconfirmed early-access records are removed after their confirmation link has been expired for 30 days. Confirmed consent is refreshed after 24 months; if it is not renewed within 30 days of that request, contact information is erased. After an early-access unsubscribe request, contact information is erased within 30 days and a limited suppression record may be retained for up to 24 months so the address is not contacted again.',
+      'The <a href="/account/delete">account deletion web fallback</a> requires a Nine Below password or access to a verified linked email. Not all providers share an email. You can also <a href="/?support=1&amp;topic=deletion">request account deletion through Support</a> without the app. We must verify ownership first. Do not send passwords or verification codes.',
+      'Deletion removes the live profile, sign-in links, active sessions and account-linked in-app support conversations. We keep closed case counts by day. Completed game history, moderation, transaction and audit records may remain for integrity, safety or legal obligations. Backup copies may persist until they expire. Website support requests and early-access registrations are separate; contact Support about those records.',
+      'The app can store your session, profile, match status, feature availability and unsynced results locally. Deleting in the app clears these for that player on that installation. It does not remotely clear other devices or change device-level notification preferences.',
+      'Deleting a player removes the active link to a tester registration. It does not unsubscribe you from early access. Use the unsubscribe link in an early-access email or contact Support. Unsubscribing stops new campaign messages; a message already in transit may still arrive.',
+      'We check early-access records daily. Unconfirmed signups and unconfirmed changes become eligible for removal 30 days after the confirmation link expires. After 730 days without renewed consent, we pause campaign messages and request confirmation. If you do not renew within 30 days of that request, or 30 days have passed since you unsubscribed, we remove contact details and linked feedback during cleanup. A limited record used to honor your opt-out and document consent becomes eligible for removal 730 days after unsubscribe. A service interruption can delay cleanup.',
     ],
   },
   {
@@ -4824,11 +4794,11 @@ app.post('/account/delete/request', accountDeletionRateLimit, async (req, res) =
     try {
       await sendAccountDeletionCode({ user, requestId, email, code, expiresAt });
       saveStore();
-    } catch (error) {
+    } catch {
       const index = accountDeletionRequests.findIndex(entry => entry.requestId === requestId);
       if (index >= 0) accountDeletionRequests.splice(index, 1);
       saveStore();
-      console.error('Account deletion verification email failed:', error?.message || error);
+      console.error('Account deletion verification email failed. Check mail delivery in Admin Health.');
     }
   }
 
@@ -4978,8 +4948,8 @@ app.post('/admin/api/auth/recovery/request', async (req, res) => {
     const result = await requestAdminPasswordRecovery(adminStore, req, req.body?.identifier, sendAdminRecoveryCode);
     if (result.changed) saveStore();
     return res.json({ ok: true, message: 'If that admin account can recover by email, a code has been sent.' });
-  } catch (error) {
-    console.error('Admin password recovery request failed:', error);
+  } catch {
+    console.error('Admin password recovery request failed. Check mail delivery in Admin Health.');
     saveStore();
     return res.status(500).json({ error: 'Recovery email could not be sent. Check SMTP settings.' });
   }
@@ -5180,23 +5150,6 @@ async function adminHealthReport({ force = false } = {}) {
   });
 
   const emailConfig = adminEmailConfigStatus();
-  if (IS_PRODUCTION || withdrawalJournal.status() !== 'Not configured') {
-    const ready = withdrawalJournal.status() === 'Backup hold' && privacySummary?.mode === 'report';
-    checks.push({
-      id: 'privacy',
-      title: 'Deletion journal & retention',
-      status: ready ? 'healthy' : 'warning',
-      summary: ready ? 'Journal verified. Historical cleanup and journal expiry are off.' : 'Journal or report needs review.',
-      checkedAt,
-      metrics: [
-        healthMetric('Journal', withdrawalJournal.status()),
-        healthMetric('Retention', privacySummary?.mode || 'Pending'),
-        healthMetric('Due items', String(privacySummary?.eligible ?? 'Pending')),
-      ],
-      details: Object.entries(privacySummary?.changes || {}).map(([kind, count]) => kind + ': ' + count),
-      guidance: ready ? [] : ['Verify the independent volume, key continuity and retention holds before any restore.'],
-    });
-  }
   const emailStatus = smtp.ok ? (smtp.mode === 'test' && IS_PRODUCTION ? 'warning' : 'healthy') : (IS_PRODUCTION ? 'critical' : 'warning');
   checks.push({
     id: 'email',
@@ -5279,16 +5232,22 @@ async function adminHealthReport({ force = false } = {}) {
     guidance: gameStatus === 'healthy' ? [] : ['Open Live Ops to review the active maintenance message, affected features, and restoration schedule.'],
   });
 
-  const openTickets = adminStore.supportTickets.filter(ticket => !['resolved', 'closed'].includes(ticket.status));
+  const openTickets = adminStore.supportTickets.filter(isOpenSupportTicket);
   const agedTickets = openTickets.filter(ticket => checkedAt - Number(ticket.createdAt || checkedAt) > 7 * 24 * 60 * 60 * 1000).length;
   const notificationEnabled = notificationConfig().enabled;
   const delivery = pushReceipts.health();
-  const operationsStatus = agedTickets > 0 || delivery.warning ? 'warning' : 'healthy';
+  const retention = retentionJob.status();
+  const legacyCases = adminStore.supportTickets.filter(ticket =>
+    !ticket.accountErased && String(ticket.userId || '').startsWith('deleted:')).length;
+  const blocked = retention.privacy?.mode === 'blocked' || ['Review required', 'Backup hold'].includes(withdrawalJournal.status())
+    || (IS_PRODUCTION && withdrawalJournal.status() === 'Not configured');
+  const operationsStatus = agedTickets > 0 || delivery.warning || retention.retry || blocked ? 'warning' : 'healthy';
   checks.push({
     id: 'notifications-support',
     title: 'Notifications & Support',
     status: operationsStatus,
-    summary: delivery.warning
+    summary: retention.retry ? 'Cleanup could not be confirmed. Retry pending.' : blocked
+      ? 'Extended cleanup paused: check journal storage, backup coverage and retention holds.' : delivery.warning
       ? `Push delivery warning in the last hour: ${delivery.warning}.`
       : agedTickets > 0
         ? `${agedTickets.toLocaleString()} support ticket(s) have been open for more than seven days.`
@@ -5303,15 +5262,26 @@ async function adminHealthReport({ force = false } = {}) {
       healthMetric('Provider accepted', delivery.accepted),
       healthMetric('Rejected', delivery.rejected),
       healthMetric('Unregistered devices', delivery.unregistered),
+      healthMetric('Retention', retention.retry ? 'Retry pending' : retention.running ? 'Running' : retention.lastCompletedAt ? 'Complete' : 'Pending'),
+      healthMetric('Last retention check (UTC)', retention.lastCompletedAt ? new Date(retention.lastCompletedAt).toISOString() : 'Pending'),
+      healthMetric('Legacy deleted cases for review', legacyCases),
+      healthMetric('Extended retention', retention.privacy?.mode || 'Pending'),
+      healthMetric('Withdrawal journal', withdrawalJournal.status()),
+      healthMetric('Eligible at last scan', retention.privacy?.eligible ?? 'Pending'),
+      healthMetric('Active retention holds', retention.privacy?.holds ?? 'Pending'),
+      ...Object.entries(retention.privacy?.changes || {}).map(([key, n]) => healthMetric('Due: ' + key, n)),
+      ...Object.entries(retention.privacy?.review || {}).map(([key, n]) => healthMetric('Review: ' + key, n)),
     ],
     details: [
       PUSH_TEST_MODE ? 'Push messages are being captured by the test outbox.' : EXPO_ACCESS_TOKEN ? 'Expo enhanced push security is configured.' : 'Expo push delivery is using the standard endpoint without enhanced access-token enforcement.',
       'Receipt counts are since server startup. Checks begin after 15 minutes. Provider acceptance does not prove the phone displayed a notification.',
       'Support requester details remain protected by admin permissions and are not included here.',
+      'Retention status is since startup. Legacy counts exclude newly scrubbed cases; this check does not change old records.',
     ],
     guidance: [
       ...(delivery.warning ? ['Check Expo push status and verify the Android FCM and iOS APNs credentials for this project.'] : []),
       ...(agedTickets ? ['Open Support to triage the oldest tickets.'] : []),
+      ...(retention.retry ? ['Check database saves. Early-access campaign processing pauses until the cleanup succeeds.'] : []),
     ],
   });
 
@@ -6142,7 +6112,7 @@ app.post('/admin/api/users/:userId/moderation', requireAdmin(adminStore, 'modera
       createdBy: req.admin.admin.adminId,
     });
   }
-  writeAudit(adminStore, req, req.admin.admin, 'admin.users.moderation', { userId: user.userId }, { reason, action, durationMs, deviceHash: deviceHash || null });
+  writeAudit(adminStore, req, req.admin.admin, 'admin.users.moderation', { userId: user.userId }, { reason, action, durationMs });
   saveStore();
   return res.json({ user: safeUser(user), bans: activeBansFor(adminStore, user, deviceHash) });
 });
@@ -6167,7 +6137,8 @@ app.patch('/admin/api/support/tickets/:ticketId', requireAdmin(adminStore, 'supp
       includePii: adminHasPermission(req.admin.admin, 'earlyAccess:piiRead'),
     })
     : adminTickets(adminStore, null, { includePii: false }).find(ticket => ticket.ticketId === result.ticket.ticketId);
-  writeAudit(adminStore, req, req.admin.admin, 'admin.support.ticket.update', { ticketId: req.params.ticketId }, req.body || {});
+  writeAudit(adminStore, req, req.admin.admin, 'admin.support.ticket.update', { ticketId: req.params.ticketId },
+    { previousStatus: result.previousStatus, status: result.ticket.status, assignedAdminId: result.ticket.assignedAdminId });
   saveStore();
   if (result.previousStatus !== result.ticket.status && result.ticket.publicAccessEnabled) {
     const statusMessage = result.ticket.status === 'resolved'
@@ -6231,6 +6202,25 @@ app.get('/admin/api/mail', requireAdmin(adminStore, 'mail:read'), (_req, res) =>
 
 // Keep only the latest review per admin, in memory. A restart requires a fresh review.
 const mailReviews = new Map();
+
+// Size-triggered eviction alone leaves identifiers indefinitely at low load.
+const requestWindows = [
+  [adminRequestWindow, 1], [accountDeletionRequestWindow, 10],
+  [publicSupportRequestWindow, 15], [earlyAccessRequestWindow, 15],
+  [playerLoginRequestWindow, 15], [signupRequestWindow, 15], [socialAuthRequestWindow, 15],
+  [supportSubmissionWindow, 60], [localResultRequestWindow, 60],
+];
+let nextWindowExpiry = 0;
+function expireRequestWindows(now) {
+  if (now < nextWindowExpiry) return;
+  nextWindowExpiry = now + 60_000;
+  for (const [buckets, minutes] of requestWindows) {
+    const suffix = ':' + Math.floor(now / (minutes * 60_000));
+    for (const key of buckets.keys()) if (!key.endsWith(suffix)) buckets.delete(key);
+  }
+  for (const [key, sent] of clubChatRate) if (sent + CLUB_CHAT_RATE_LIMIT_MS <= now) clubChatRate.delete(key);
+  for (const [key, review] of mailReviews) if (review.expiresAt <= now) mailReviews.delete(key);
+}
 app.post('/admin/api/mail/preview', requireAdmin(adminStore, 'mail:write'), (req, res) => handleAdminMail(req, res, true));
 app.post('/admin/api/mail', requireAdmin(adminStore, 'mail:write'), (req, res) => handleAdminMail(req, res, false));
 
@@ -6278,8 +6268,6 @@ function handleAdminMail(req, res, preview) {
     if (queueConfiguredPushToUser(user.userId, 'mail', {
       keyName: 'mail',
       dedupeKey: `mail:${result.batchId}:${user.userId}`,
-      templateData: { title: payload.title, displayName: user.displayName },
-      data: { type: 'mail', batchId: result.batchId },
     })) pushed += 1;
     io.to(`user:${user.userId}`).emit('mail:update', mailSummaryForUser(mailEntries, user.userId));
   }
@@ -6833,9 +6821,6 @@ app.post('/admin/api/notifications/send', requireAdmin(adminStore, 'notification
     title: req.body?.title,
     body: req.body?.body,
     targetUserId: target?.userId || null,
-    data: {
-      campaignId: cleanPushText(req.body?.campaignId || '', 60),
-    },
   });
   if (result.error) return res.status(400).json({ error: result.error });
   writeAudit(adminStore, req, req.admin.admin, 'admin.notifications.custom.send', { userId: target?.userId || null }, {
@@ -6908,8 +6893,11 @@ app.post('/admin/api/early-access/signups/:signupId/erase', requireAdmin(adminSt
   withdrawalJournal.record('signup', req.params.signupId, Date.now());
   const linkedTicketsErased = eraseLinkedEarlyAccessFeedback([req.params.signupId]);
   writeAudit(adminStore, req, req.admin.admin, 'admin.early_access.signup.erase', { signupId: req.params.signupId }, { reason, linkedTicketsErased });
-  saveStore();
-  if (postgresStore) await postgresStore.saveEarlyAccessSignup(earlyAccessStore.signups.find(item => item.signupId === req.params.signupId));
+  try {
+    await persistCriticalState();
+  } catch {
+    return res.status(503).json({ error: 'Erasure could not be confirmed. Retry shortly.' });
+  }
   return res.json(result);
 });
 
@@ -6974,8 +6962,8 @@ app.post('/admin/api/early-access/campaigns/:campaignId/test-send', requireAdmin
     writeAudit(adminStore, req, req.admin.admin, 'admin.early_access.campaign.test_send', { campaignId: campaign.campaignId }, { reason });
     saveStore();
     return res.json({ ok: true });
-  } catch (error) {
-    return res.status(502).json({ error: error?.message || 'Test email could not be sent.' });
+  } catch {
+    return res.status(502).json({ error: 'Test email could not be sent. Check mail delivery in Admin Health.' });
   }
 });
 
@@ -7124,8 +7112,6 @@ app.post('/early-access/signups', earlyAccessRateLimit, async (req, res) => {
   try {
     result = submitEarlyAccessSignup(earlyAccessStore, req.body || {}, {
       env: process.env,
-      ipHash: earlyAccessIpHash(req),
-      referrerHost: earlyAccessReferrerHost(req, req.body || {}),
     });
   } catch (error) {
     console.error('Early-access signup security configuration failed:', redactEarlyAccessError(error?.message || error));
@@ -7325,7 +7311,7 @@ app.post('/auth/social/login', socialAuthRateLimit, providerRoute(async (req, re
     providerAuth.attachAppleGrant(linkedUser.authProviders[provider], profile);
     const session = createSession(linkedUser.userId);
     saveStore();
-    if (profile.transactionId) await persistProviderState();
+    if (profile.transactionId) await persistCriticalState();
     return res.json({ token: session.token, user: safeUser(linkedUser) });
   }
 
@@ -7334,7 +7320,7 @@ app.post('/auth/social/login', socialAuthRateLimit, providerRoute(async (req, re
     return res.json({
       requiresProfile: true,
       provider,
-      suggestedDisplayName: suggestedSocialDisplayName(profile),
+      suggestedDisplayName: '', // The user chooses a public name, independent of provider identity.
       inviteRequired: signupInvitesRequired(),
     });
   }
@@ -7358,7 +7344,7 @@ app.post('/auth/social/login', socialAuthRateLimit, providerRoute(async (req, re
     writeAudit(adminStore, req, null, 'auth.signup.invite_used', { userId: user.userId, inviteId: invite.inviteId, earlyAccessSignupId: invite.earlyAccessSignupId || null }, { codePreview: invite.codePreview || null });
   }
   saveStore();
-  if (profile.transactionId) await persistProviderState();
+  if (profile.transactionId) await persistCriticalState();
   return res.json({ token: session.token, user: safeUser(user) });
 }));
 
@@ -7390,13 +7376,17 @@ app.post('/auth/social/link', requireAuth, socialAuthRateLimit, providerRoute(as
   if (!providerAuth.consume(profile)) return res.status(401).json({ error: 'Sign-in expired. Please start again.' });
   const mergedLink = current ? { ...current, lastLoginAt: now } : socialLinkFromProfile(profile, now);
   providerAuth.attachAppleGrant(mergedLink, profile);
-  req.auth.user.authProviders[provider] = current
-    ? { ...mergedLink, ...(provider !== 'apple' ? { email: profile.email || current.email, emailVerified: profile.email ? profile.emailVerified : current.emailVerified } : {}) }
-    : mergedLink;
+  if (current && provider !== 'apple' && profile.email) {
+    mergedLink.email = '';
+    mergedLink.emailVerified = false;
+    delete mergedLink.contactEncrypted;
+    storeVerifiedContact(mergedLink, profile);
+  }
+  req.auth.user.authProviders[provider] = mergedLink;
   normalizeAuthProviders(req.auth.user);
   writeAudit(adminStore, req, null, 'auth.social.link', { userId: req.auth.user.userId, provider });
   saveStore();
-  if (profile.transactionId) await persistProviderState();
+  if (profile.transactionId) await persistCriticalState();
   return res.json({ user: safeUser(req.auth.user) });
 }));
 
@@ -7421,7 +7411,7 @@ app.delete('/auth/account', requireAuth, accountDeletionRateLimit, providerRoute
   }
   const result = await deletePlayerAccount(req.auth.user, req, `in-app-${verification.method}`);
   if (result.error) return res.status(409).json(result);
-  return res.json({ ok: true });
+  return res.json({ ok: true, deletedUserId: req.auth.user.userId });
 }));
 
 app.get('/auth/me', requireAuth, (req, res) => res.json({ user: safeUser(req.auth.user) }));
@@ -7989,13 +7979,6 @@ app.post('/friends/requests', requireAuth, requireFeature('social'), (req, res) 
   queueConfiguredPushToUser(target.userId, 'friendRequest', {
     keyName: 'friendRequest',
     dedupeKey: outgoingRequest?.id || `friend:${req.auth.user.userId}:${target.userId}`,
-    templateData: {
-      fromDisplayName: req.auth.user.displayName,
-    },
-    data: {
-      type: 'friendRequest',
-      fromUserId: req.auth.user.userId,
-    },
   });
   return res.json({ social: socialSummary(req.auth.user) });
 });
@@ -8212,7 +8195,10 @@ app.post('/results/local', requireAuth, localResultRateLimit, requireFeature(req
   const normalizedPlayers = submittedPlayers.length
     ? submittedPlayers.slice(0, 4).map((player, index) => ({
       userId: index === 0 ? req.auth.user.userId : `local-${index + 1}`,
-      displayName: index === 0 ? req.auth.user.displayName : String(player.displayName || `Player ${index + 1}`).slice(0, 32),
+      // Preserve known bot labels but never save free-form local guest names.
+      displayName: index === 0 ? req.auth.user.displayName
+        : mode === 'solo' && ['Easy AI ' + index, 'Hard AI ' + index].includes(player.displayName)
+          ? player.displayName : `Player ${index + 1}`,
       total: localScore(player.total),
       won: Boolean(player.won),
     }))
@@ -8456,16 +8442,6 @@ app.post('/rooms/:code/invites', requireAuth, requireFeature('social'), (req, re
   queueConfiguredPushToUser(target.userId, 'roomInvite', {
     keyName: 'roomInvite',
     dedupeKey: invite.id,
-    templateData: {
-      fromDisplayName: req.auth.user.displayName,
-      roomCode: room.code,
-    },
-    data: {
-      type: 'roomInvite',
-      inviteId: invite.id,
-      roomCode: room.code,
-      fromUserId: req.auth.user.userId,
-    },
   });
   return res.json({ invite: publicRoomInvite(target, invite), social: socialSummary(req.auth.user) });
 });
@@ -8961,7 +8937,7 @@ io.on('connection', (socket) => {
 const maintenanceTimer = setInterval(async () => {
   if (!storeReady || !persistenceWriterReady) return;
   const now = Date.now();
-  observePrivacy(now);
+  expireRequestWindows(now);
   const scheduleResult = processAvailabilitySchedules(availabilityStore, { now });
   if (scheduleResult.changes.length) {
     const latestRevision = scheduleResult.changes.at(-1)?.revision || null;
@@ -8978,42 +8954,37 @@ const maintenanceTimer = setInterval(async () => {
     nextPushReceiptCheck = now + 60_000;
     void pushReceipts.poll().catch(() => console.error('Push receipt processing failed.'));
   }
+  if (persistenceWriterReady) await retentionJob.run();
   if (now - lastDailyPushScanAt >= PUSH_DAILY_SCAN_MS) {
     lastDailyPushScanAt = now;
     queueDailyBonusPushes(now);
   }
-  if (now - lastEarlyAccessRetentionAt >= 24 * 60 * 60 * 1000) {
-    lastEarlyAccessRetentionAt = now;
-    const retention = applyEarlyAccessRetention(earlyAccessStore, { now, env: process.env });
-    for (const id of [...retention.erasedSignupIds, ...retention.removedSignupIds]) {
-      withdrawalJournal.record('signup', id, now);
+  const retention = retentionJob.status();
+  if (persistenceWriterReady) {
+    // The retention job already checks the mount before its daily sweep.
+    const completed = retention.lastCompletedAt && retention.lastCompletedAt !== lastPrivacyReport;
+    if (!completed && now >= nextJournalCheck) withdrawalJournal.maintain(now);
+    if (completed || now >= nextJournalCheck) {
+      nextJournalCheck = now + (withdrawalJournal.status() === 'Review required' ? 60_000 : 3_600_000);
     }
-    const linkedTicketsErased = eraseLinkedEarlyAccessFeedback([
-      ...retention.erasedSignupIds,
-      ...retention.removedSignupIds,
-    ], now);
-    if (retention.changed || linkedTicketsErased) saveStore();
-    if (postgresStore && retention.erasedSignupIds.length) {
-      for (const signupId of retention.erasedSignupIds) {
-        const signup = earlyAccessStore.signups.find(item => item.signupId === signupId);
-        if (signup) await postgresStore.saveEarlyAccessSignup(signup);
+    if (completed) {
+      lastPrivacyReport = retention.lastCompletedAt;
+      console.log('[privacy] ' + JSON.stringify({ ...retention.privacy, journal: withdrawalJournal.status(),
+        continuity: withdrawalJournal.continuity() }));
+    }
+    if (!verifiedSave && postgresStore) {
+      const status = postgresStore.runtimeStatus();
+      firstSaveAt ??= status.lastSuccessfulSaveAt;
+      if (firstSaveAt && status.lastSuccessfulSaveAt > firstSaveAt && !status.lastSaveErrorCode) {
+        verifiedSave = true;
+        console.log('[persistence] successive queued saves verified.');
       }
-    }
-    if (postgresStore && retention.removedSignupIds.length) {
-      try {
-        await postgresStore.deleteEarlyAccessSignups(retention.removedSignupIds);
-      } catch (error) {
-        console.error('Early-access retention deletion failed:', redactEarlyAccessError(error?.message || error));
-        return;
-      }
-    }
-    for (const reconfirmation of retention.reconfirmations) {
-      queueSupportEmail('Early-access reconfirmation email', () => sendEarlyAccessConfirmation(reconfirmation));
     }
   }
-  void processEarlyAccessEmailQueue();
+  if (persistenceWriterReady && !retention.running && !retention.retry) void processEarlyAccessEmailQueue();
   for (const [token, session] of sessions) if (session.expiresAt <= now) sessions.delete(token);
   for (const [code, room] of rooms) {
+    expireRoomChat(room, now);
     const gameChanged = resolveRoomExpiredTimers(room);
     recordCompletedGame(room);
     const keepActiveMatch = room.status === 'playing' && room.game && !room.game.completed;

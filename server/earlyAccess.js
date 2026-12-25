@@ -281,15 +281,6 @@ export function updateEarlyAccessConfig(store, patch = {}) {
   return { ...store.config };
 }
 
-function attributionFrom(body = {}, options = {}) {
-  return {
-    utmSource: safeEarlyAccessText(body.utmSource || body.utm_source, 80),
-    utmMedium: safeEarlyAccessText(body.utmMedium || body.utm_medium, 80),
-    utmCampaign: safeEarlyAccessText(body.utmCampaign || body.utm_campaign, 80),
-    referrerHost: safeEarlyAccessText(options.referrerHost || body.referrerHost, 120),
-  };
-}
-
 function newContact(email, firstName, manageToken, platformEmail = '', deviceModel = '', osVersion = '') {
   return {
     email,
@@ -306,17 +297,25 @@ function addConsentEvent(signup, type, at, details = {}) {
   if (signup.consentHistory.length > 30) signup.consentHistory.splice(0, signup.consentHistory.length - 30);
 }
 
-function eraseEarlyAccessPii(signup, at, eventType = 'erased') {
-  signup.contactEncrypted = '';
+function discardPendingUpdate(signup) {
   signup.pendingContactEncrypted = '';
-  signup.manageTokenHash = '';
-  signup.manageTokenExpiresAt = null;
+  signup.pendingPlatforms = [];
   signup.pendingManageTokenHash = '';
   signup.pendingManageTokenExpiresAt = null;
   signup.confirmationTokenHash = '';
   signup.confirmationExpiresAt = null;
+}
+
+function eraseEarlyAccessPii(signup, at, eventType = 'erased') {
+  discardPendingUpdate(signup);
+  signup.contactEncrypted = '';
+  signup.manageTokenHash = '';
+  signup.manageTokenExpiresAt = null;
+  signup.confirmationSendHistory = [];
+  signup.lastConfirmationSentAt = null;
+  signup.consentHistory = signup.consentHistory.filter(Boolean).map(({ type, at, consentVersion, policyVersion }) =>
+    ({ type, at, consentVersion, policyVersion }));
   signup.platforms = [];
-  signup.pendingPlatforms = [];
   signup.source = '';
   signup.attribution = {};
   signup.tags = [];
@@ -371,8 +370,8 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
       testerStage: 'waitlisted',
       createdAt: at,
       updatedAt: at,
-      source: safeEarlyAccessText(body.source || 'website', 80),
-      attribution: attributionFrom(body, options),
+      source: 'website',
+      attribution: {},
     });
     store.signups.push(signup);
   } else {
@@ -387,8 +386,8 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
       currentContact.deviceModel,
       currentContact.osVersion,
     ), options.env);
-    signup.source = safeEarlyAccessText(body.source || signup.source || 'website', 80);
-    signup.attribution = attributionFrom(body, options);
+    signup.source = 'website';
+    signup.attribution = {};
     if (signup.consentStatus === 'confirmed') {
       signup.pendingContactEncrypted = nextContactEncrypted;
       signup.pendingPlatforms = platforms;
@@ -422,7 +421,6 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
   addConsentEvent(signup, 'submitted', at, {
     consentVersion: store.config.consentVersion,
     policyVersion: store.config.policyVersion,
-    ipHash: safeEarlyAccessText(options.ipHash, 80),
   });
   return { ok: true, queued: true, signup, confirmationToken, email, firstName };
 }
@@ -544,6 +542,10 @@ export function unsubscribeEarlyAccess(store, token, options = {}) {
   if (!signup) return { ok: true };
   const at = nowValue(options);
   if (signup.consentStatus !== 'unsubscribed') {
+    // A previous confirmation or preferences link cannot undo an opt-out.
+    discardPendingUpdate(signup);
+    signup.needsReconfirmation = false;
+    signup.reconfirmationRequestedAt = null;
     signup.consentStatus = 'unsubscribed';
     signup.unsubscribedAt = at;
     signup.testerStage = 'declined';
@@ -1129,14 +1131,18 @@ export function applyEarlyAccessRetention(store, options = {}) {
   let removed = 0;
   let erased = 0;
   const reconfirmations = [];
+  let consentChanged = false;
   const removedSignupIds = [];
   const erasedSignupIds = [];
   for (const signup of store.signups) {
     if (signup.consentStatus === 'confirmed' && signup.consentRefreshedAt && signup.consentRefreshedAt + CONSENT_TTL_MS <= at) {
+      // A renewal must not apply an unverified change of contact or platform.
+      discardPendingUpdate(signup);
       const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
       const confirmationToken = crypto.randomBytes(32).toString('base64url');
       signup.consentStatus = 'pending';
       signup.needsReconfirmation = true;
+      consentChanged = true;
       signup.reconfirmationRequestedAt = at;
       signup.confirmationPurpose = 'reconfirm';
       signup.confirmationTokenHash = tokenHash(confirmationToken, options.env, 'confirmation');
@@ -1152,6 +1158,12 @@ export function applyEarlyAccessRetention(store, options = {}) {
         email: contact.email,
         firstName: contact.firstName || '',
       });
+    }
+    if (signup.consentStatus === 'confirmed' && signup.confirmationPurpose === 'update'
+        && signup.confirmationExpiresAt && signup.confirmationExpiresAt + PENDING_RETENTION_MS <= at) {
+      discardPendingUpdate(signup);
+      signup.updatedAt = at;
+      consentChanged = true;
     }
     if (signup.needsReconfirmation && signup.reconfirmationRequestedAt && signup.reconfirmationRequestedAt + PENDING_RETENTION_MS <= at && !signup.erasedAt) {
       eraseEarlyAccessPii(signup, at, 'reconfirmation_expired');
@@ -1174,5 +1186,5 @@ export function applyEarlyAccessRetention(store, options = {}) {
     }
     return true;
   });
-  return { removed, erased, reconfirmations, removedSignupIds, erasedSignupIds, changed: removed + erased + reconfirmations.length > 0 };
+  return { removed, erased, reconfirmations, removedSignupIds, erasedSignupIds, changed: removed + erased > 0 || consentChanged };
 }
