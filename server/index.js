@@ -749,6 +749,7 @@ const retentionJob = createRetentionJob({
   store: earlyAccessStore,
   // Extended retention is diagnostic only, even if an enforcement flag is set.
   sweep: at => ({ summary: retentionReport({
+    auditJournal: process.env.RAILWAY_ENVIRONMENT_NAME === 'production' ? withdrawalJournal : null,
     admin: adminStore, early: earlyAccessStore, users, clubs, results, mail: mailEntries,
     season: rankedSeason, seasons: competitiveStore.seasons,
     transactions: providerTransactions, deletionRequests: accountDeletionRequests, events: operationalHealthEvents,
@@ -5239,14 +5240,16 @@ async function adminHealthReport({ force = false } = {}) {
   const retention = retentionJob.status();
   const legacyCases = adminStore.supportTickets.filter(ticket =>
     !ticket.accountErased && String(ticket.userId || '').startsWith('deleted:')).length;
+  const auditWarning = !!retention.privacy?.review?.auditChain;
   const blocked = retention.privacy?.mode === 'blocked' || ['Review required', 'Backup hold'].includes(withdrawalJournal.status())
     || (IS_PRODUCTION && withdrawalJournal.status() === 'Not configured');
-  const operationsStatus = agedTickets > 0 || delivery.warning || retention.retry || blocked ? 'warning' : 'healthy';
+  const operationsStatus = agedTickets > 0 || delivery.warning || retention.retry || blocked || auditWarning ? 'warning' : 'healthy';
   checks.push({
     id: 'notifications-support',
     title: 'Notifications & Support',
     status: operationsStatus,
-    summary: retention.retry ? 'Cleanup could not be confirmed. Retry pending.' : blocked
+    summary: auditWarning ? 'Audit history needs review. Historical cleanup remains blocked.'
+      : retention.retry ? 'Cleanup could not be confirmed. Retry pending.' : blocked
       ? 'Extended cleanup paused: check journal storage, backup coverage and retention holds.' : delivery.warning
       ? `Push delivery warning in the last hour: ${delivery.warning}.`
       : agedTickets > 0
@@ -5267,6 +5270,10 @@ async function adminHealthReport({ force = false } = {}) {
       healthMetric('Legacy deleted cases for review', legacyCases),
       healthMetric('Extended retention', retention.privacy?.mode || 'Pending'),
       healthMetric('Withdrawal journal', withdrawalJournal.status()),
+      ...(retention.privacy?.legacyAudit ? [
+        healthMetric('Preserved audit history', retention.privacy.legacyAudit.status),
+        healthMetric('Legacy branches (retained)', retention.privacy.legacyAudit.branches),
+      ] : []),
       healthMetric('Eligible at last scan', retention.privacy?.eligible ?? 'Pending'),
       healthMetric('Active retention holds', retention.privacy?.holds ?? 'Pending'),
       ...Object.entries(retention.privacy?.changes || {}).map(([key, n]) => healthMetric('Due: ' + key, n)),
@@ -5274,6 +5281,7 @@ async function adminHealthReport({ force = false } = {}) {
     ],
     details: [
       PUSH_TEST_MODE ? 'Push messages are being captured by the test outbox.' : EXPO_ACCESS_TOKEN ? 'Expo enhanced push security is configured.' : 'Expo push delivery is using the standard endpoint without enhanced access-token enforcement.',
+      ...(withdrawalJournal.status() === 'Backup hold' ? ['Backup hold: journal expiry and extended cleanup are disabled.'] : []),
       'Receipt counts are since server startup. Checks begin after 15 minutes. Provider acceptance does not prove the phone displayed a notification.',
       'Support requester details remain protected by admin permissions and are not included here.',
       'Retention status is since startup. Legacy counts exclude newly scrubbed cases; this check does not change old records.',
