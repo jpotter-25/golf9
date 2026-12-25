@@ -188,7 +188,8 @@ import {
   setAdminCookie,
   signupInvitesRequired,
   startAdminMfaEnrollment,
-  trackUserDevice,
+  deviceRiskSignal,
+  recordUserDevice,
   updateAdminAccount,
   updateSupportTicket,
   addSupportNote,
@@ -497,6 +498,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  // Even a signed-out device can have a local HTTP cache. Include session
+  // creation and account recovery, which don't start with a bearer token.
+  if (req.headers.authorization || /^\/(auth|account|support|app\/availability)(\/|$)/i.test(req.path)) {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (IS_PRODUCTION) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   return next();
@@ -4694,15 +4700,16 @@ app.get('/privacy', (_req, res) => sendLegalPage(res, 'Privacy Policy', [
     title: 'Sharing',
     body: [
       'We do not sell personal information. We share information only when needed to operate Nine Below, such as with hosting, database, app-store, authentication, and infrastructure providers, or when required by law or necessary to protect the game and its players.',
-      'Some in-game information, such as display name, avatar initial, match activity, scores, profile stats, club membership, and chat messages, may be visible to other players depending on the feature you use.',
+      'Other signed-in players, including people who are not your friends, can search by display name and view your profile. They can see your player ID, display name, avatar, club, rank, achievements, stats, whether you are online or in a room, and the scores and times of up to five recent matches. Choose a display name you are comfortable sharing. Other players in a chat can see the messages you send there.',
     ],
   },
   {
     title: 'Retention And Deletion',
     body: [
-      'We keep account and gameplay information while your account is active or as needed to operate Nine Below, resolve disputes, prevent abuse, and satisfy legal or store-platform requirements. While signed in to Nine Below, you can delete your account under <strong>Settings &gt; Account and sign-in &gt; Delete My Account</strong>.',
+      'We keep account and gameplay information while your account is active or as needed to operate Nine Below, resolve disputes, prevent abuse, and satisfy legal or store-platform requirements. To delete your account, sign in and open <strong>Settings &gt; Account and sign-in &gt; Delete My Account</strong>. If your version does not show this option, use the web form or contact Support below.',
       'The <a href="/account/delete">account deletion web fallback</a> requires a Nine Below password or access to a verified linked email. Not all providers share an email. You can also <a href="/?support=1&amp;topic=deletion">request account deletion through Support</a> without the app. We must verify ownership first. Do not send passwords or verification codes.',
-      'Deletion removes the live profile, sign-in links, active sessions and account-linked in-app support conversations. We keep closed case counts by day. Completed game history, moderation, transaction and audit records may remain for integrity, safety or legal obligations. Backup copies may persist until they expire. Website support requests and early-access registrations are separate; contact Support about those records.',
+      'Deletion removes the live profile, sign-in links, active sessions and account-linked in-app support conversations. We keep closed case counts by day. Completed game history, moderation, transaction and audit records may remain for integrity, safety or legal obligations. Website support requests and early-access registrations are separate; contact Support about those records.',
+      'Backups can still contain deleted data. Scheduled backups expire automatically, but some recovery copies have no automatic expiration and require separate review and removal. We keep a separate record of deletion requests and opt-outs to help prevent data from returning during recovery.',
       'The app can store your session, profile, match status, feature availability and unsynced results locally. Deleting in the app clears these for that player on that installation. It does not remotely clear other devices or change device-level notification preferences.',
       'Deleting a player removes the active link to a tester registration. It does not unsubscribe you from early access. Use the unsubscribe link in an early-access email or contact Support. Unsubscribing stops new campaign messages; a message already in transit may still arrive.',
       'We check early-access records daily. Unconfirmed signups and unconfirmed changes become eligible for removal 30 days after the confirmation link expires. After 730 days without renewed consent, we pause campaign messages and request confirmation. If you do not renew within 30 days of that request, or 30 days have passed since you unsubscribed, we remove contact details and linked feedback during cleanup. A limited record used to honor your opt-out and document consent becomes eligible for removal 730 days after unsubscribe. A service interruption can delay cleanup.',
@@ -7257,9 +7264,10 @@ app.post('/auth/signup', signupRateLimit, async (req, res) => {
   const userId = crypto.randomUUID();
   const { salt, passwordHash } = await hashPasswordAsync(password);
   const user = normalizeUserProgression({ userId, displayName: displayNameCheck.displayName, salt, passwordHash, stats: { gamesPlayed: 0, wins: 0 } });
-  const deviceHash = trackUserDevice(user, req, req.body?.deviceId);
+  const deviceHash = deviceRiskSignal(req, req.body?.deviceId);
   const moderationError = banErrorFor(adminStore, user, deviceHash);
   if (moderationError) return res.status(403).json({ error: moderationError });
+  recordUserDevice(user, req, deviceHash);
   const invite = consumeSignupInvite(adminStore, inviteCheck.invite, user);
   users.set(userId, user);
   const session = createSession(userId);
@@ -7277,7 +7285,7 @@ app.post('/auth/login', playerLoginRateLimit, (req, res) => {
   const password = rawPassword.trim();
   const user = [...users.values()].find(item => item.displayName.toLowerCase() === displayName.toLowerCase());
   if (!user) return res.status(401).json({ error: 'Invalid credentials.' });
-  const deviceHash = trackUserDevice(user, req, req.body?.deviceId);
+  const deviceHash = deviceRiskSignal(req, req.body?.deviceId);
   const moderationError = banErrorFor(adminStore, user, deviceHash);
   if (moderationError) return res.status(403).json({ error: moderationError });
   const rawHash = hashPassword(rawPassword, user.salt).passwordHash;
@@ -7295,6 +7303,7 @@ app.post('/auth/login', playerLoginRateLimit, (req, res) => {
     normalizeUserRecord(user);
     saveStore();
   }
+  recordUserDevice(user, req, deviceHash);
   const session = createSession(user.userId);
   return res.json({ token: session.token, user: safeUser(user) });
 });
@@ -7311,10 +7320,11 @@ app.post('/auth/social/login', socialAuthRateLimit, providerRoute(async (req, re
 
   const linkedUser = findUserByProvider(provider, profile.providerUserId);
   if (linkedUser) {
-    const deviceHash = trackUserDevice(linkedUser, req, req.body?.deviceId);
+    const deviceHash = deviceRiskSignal(req, req.body?.deviceId);
     const moderationError = banErrorFor(adminStore, linkedUser, deviceHash);
     if (moderationError) return res.status(403).json({ error: moderationError });
     if (!providerAuth.consume(profile)) return res.status(401).json({ error: 'Sign-in expired. Please start again.' });
+    recordUserDevice(linkedUser, req, deviceHash);
     linkedUser.authProviders[provider].lastLoginAt = Date.now();
     providerAuth.attachAppleGrant(linkedUser.authProviders[provider], profile);
     const session = createSession(linkedUser.userId);
@@ -7339,10 +7349,11 @@ app.post('/auth/social/login', socialAuthRateLimit, providerRoute(async (req, re
   if (displayNameCheck.error) return res.status(displayNameCheck.error.includes('taken') ? 409 : 400).json({ error: displayNameCheck.error });
 
   const user = createSocialUser(profile, displayNameCheck.displayName);
-  const deviceHash = trackUserDevice(user, req, req.body?.deviceId);
+  const deviceHash = deviceRiskSignal(req, req.body?.deviceId);
   const moderationError = banErrorFor(adminStore, user, deviceHash);
   if (moderationError) return res.status(403).json({ error: moderationError });
   if (!providerAuth.consume(profile)) return res.status(401).json({ error: 'Sign-in expired. Please start again.' });
+  recordUserDevice(user, req, deviceHash);
   const invite = consumeSignupInvite(adminStore, inviteCheck.invite, user);
   users.set(user.userId, user);
   const session = createSession(user.userId);
@@ -7533,8 +7544,20 @@ app.post('/push/unregister', requireAuth, (req, res) => {
 
 app.get('/social/me', requireAuth, requireFeature('social'), (req, res) => res.json({ social: socialSummary(req.auth.user) }));
 
-app.get('/players/search', requireAuth, requireFeature('social'), (req, res) => {
-  const query = String(req.query.q || '').trim().toLowerCase();
+// New clients send the term in JSON so it stays out of request URLs.
+// Keep authenticated GET for installed versions. Never merge the two inputs.
+function registerSearch(path, feature, handler) {
+  const search = (req, res) => {
+    const term = req.method === 'POST' ? req.body?.q : req.query.q ?? '';
+    if (typeof term !== 'string') return res.status(400).json({ error: 'Invalid search term.' });
+    return handler(req, res, term.trim().toLowerCase());
+  };
+  const gates = [requireAuth, requireFeature(feature), search];
+  app.get(path, ...gates);
+  app.post(path, ...gates);
+}
+
+registerSearch('/players/search', 'social', (req, res, query) => {
   if (query.length < 2) return res.json({ players: [] });
   const players = [...users.values()]
     .filter(user => user.userId !== req.auth.user.userId && visiblePlayer(user) && user.displayName.toLowerCase().includes(query))
@@ -7602,8 +7625,7 @@ app.post('/clubs', requireAuth, requireFeature('clubs.management'), (req, res) =
   return res.json({ club: publicClubProfile(created.club, users, req.auth.user.userId, rankedSeason), user: safeUser(req.auth.user) });
 });
 
-app.get('/clubs/search', requireAuth, requireFeature('clubs'), (req, res) => {
-  const query = String(req.query.q || '').trim().toLowerCase();
+registerSearch('/clubs/search', 'clubs', (req, res, query) => {
   const pool = [...clubs.values()].filter(club => {
     if (!query) return true;
     return club.name.toLowerCase().includes(query) || club.tag.toLowerCase().includes(query);
@@ -8508,15 +8530,16 @@ function socketAuth(socket) {
   const token = socket.handshake.auth?.token;
   const auth = authenticateToken(token);
   if (!auth) return null;
-  const deviceHash = trackUserDevice(auth.user, {
+  const deviceRequest = {
     headers: {
       'x-golf9-device-id': socket.handshake.auth?.deviceId || socket.handshake.headers?.['x-golf9-device-id'],
       'x-golf9-platform': socket.handshake.auth?.platform || socket.handshake.headers?.['user-agent'],
-      'user-agent': socket.handshake.headers?.['user-agent'],
     },
-  });
+  };
+  const deviceHash = deviceRiskSignal(deviceRequest);
   const moderationError = banErrorFor(adminStore, auth.user, deviceHash);
   if (moderationError) return null;
+  recordUserDevice(auth.user, deviceRequest, deviceHash);
   return auth;
 }
 

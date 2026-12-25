@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildClubStandings } from '../clubStandings.js';
 import { expireRoomChat, sweepPrivacy } from '../privacyRetention.js';
+import { retentionReport } from '../retentionReport.js';
 import { normalizeAdminStore, updateSupportTicket, writeAudit } from '../admin.js';
 
 const at = Date.UTC(2028, 2, 1);
@@ -125,6 +126,21 @@ test('ranked season close governs expiry, lifetime scores roll forward exactly o
   assert.equal(club.treasury.balance, 88);
   assert.equal(club.prestige.tier, 2);
   assert.deepEqual([club.treasury.donations, club.prestige.history, club.announcements], [[], [], []]);
+});
+
+test('reports predict notification key cleanup when the last token expires, without changing the outbox', () => {
+  const s = fixture();
+  for (const [id, dates] of [['expired', [ago(90)]], ['mixed', [ago(91), ago(90) + 1]], ['undated', [null]]]) {
+    s.users.set(id, { pushNotifications: { tokens: dates.map(updatedAt => ({ updatedAt })), lastKeys: { turn: 'test' } } });
+  }
+  const before = structuredClone(s);
+  const report = retentionReport(s, at, {});
+  assert.deepEqual(report.changes, { tokens: 2, pushKeys: 1 });
+  assert.deepEqual(sweepPrivacy(s, at, {}).summary, report);
+  assert.deepEqual(s, before);
+  assert.deepEqual(sweepPrivacy(s, at, enforce).summary.changes, report.changes);
+  assert.deepEqual(s.users.get('expired').pushNotifications.lastKeys, {});
+  for (const id of ['mixed', 'undated']) assert.equal(s.users.get(id).pushNotifications.lastKeys.turn, 'test');
 });
 
 test('device expiry, used challenges and transient chat do not delete inactive accounts', () => {

@@ -138,7 +138,7 @@ export function sweepPrivacy(state, at, env = process.env) {
     prune(user.knownDevices, 'devices', d => aged(d.lastSeenAt, 30));
     const push = user.pushNotifications;
     prune(push?.tokens, 'tokens', t => aged(t.updatedAt, 90));
-    if (push && !push.tokens?.length && Object.keys(push.lastKeys || {}).length && due('pushKeys')) push.lastKeys = {};
+    if (push && !push.tokens?.some(t => !aged(t.updatedAt, 90)) && Object.keys(push.lastKeys || {}).length && due('pushKeys')) push.lastKeys = {};
   }
   for (const club of clubs.values()) {
     prune(club.announcements, 'announcements', row => !held('announcement', row.id) && aged(row.createdAt, 90));
