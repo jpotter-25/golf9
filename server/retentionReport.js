@@ -1,3 +1,5 @@
+import { reviewLegacyAudit } from './auditHistory.js';
+
 const DAY = 86_400_000;
 const valid = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15;
 const classes = new Set(['case', 'ban', 'invite', 'audit', 'delivery', 'mail', 'result', 'announcement', 'clubLedger']);
@@ -151,10 +153,13 @@ export function retentionReport(state, at, env = process.env) {
   // Remove a contiguous prefix only. Keep the last expired hash as the
   // anchor, including when every row expires. Never rewrite history.
   const audit = admin.adminAudit || [];
+  const legacyAudit = state.auditJournal
+    ? reviewLegacyAudit(audit, admin.auditAnchor, state.auditJournal) : null;
+  if (legacyAudit && !['Baseline recorded', 'Baseline matched'].includes(legacyAudit.status)) count('auditChain');
   let prefix = 0;
   let previous = admin.auditAnchor || '';
   const seen = new Set([previous]);
-  for (const [index, row] of audit.entries()) {
+  for (const [index, row] of (legacyAudit ? [] : audit).entries()) {
     if (!row.auditId || !row.entryHash || seen.has(row.entryHash) || row.previousHash !== previous
       || !valid(row.createdAt) || (index && row.createdAt < audit[index - 1].createdAt)) {
       count('auditChain');
@@ -167,5 +172,5 @@ export function retentionReport(state, at, env = process.env) {
   }
   if (prefix) changes.audit = prefix;
   const eligible = Object.values(changes).reduce((n, v) => n + v, 0);
-  return { mode, eligible, changes, review: counts, holds: holds.size };
+  return { mode, eligible, changes, review: counts, holds: holds.size, ...(legacyAudit && { legacyAudit }) };
 }

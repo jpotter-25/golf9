@@ -27,6 +27,7 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
   let bounded = false;
   let continuity = 'unverified';
   let canInitialize = !prepare;
+  let auditObserved = false;
   let prepared = false;
   const pending = new Map();
   function check() {
@@ -142,7 +143,23 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
     }
     return rows;
   }
-  return { record, maintain, status, read, continuity: () => continuity };
+  function verifyLegacyAudit(snapshot) {
+    if (!verified || failed || continuity !== 'reopened') throw new Error('Journal not verified');
+    witness();
+    const file = path.join(dir, '.ninebelow-audit-20261224-v1');
+    const digest = persistentCredentialVerifier(snapshot, 'legacy-audit-20261224', env);
+    // One-time rollout window. A later missing marker requires investigation.
+    const initialize = !fs.existsSync(file);
+    if (initialize && !auditObserved && Date.now() < Date.parse('2026-12-25T06:00:00Z')) {
+      fs.writeFileSync(file, digest, { flag: 'wx', mode: 0o600, flush: true });
+    }
+    auditObserved = true;
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== digest.length
+        || fs.readFileSync(file, 'utf8') !== digest) throw new Error('Legacy audit mismatch');
+    return initialize ? 'Baseline recorded' : 'Baseline matched';
+  }
+  return { record, maintain, status, read, verifyLegacyAudit, continuity: () => continuity };
 }
 
 // Only bootstrap on a real Railway volume, never in an image layer. A prior
