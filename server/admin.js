@@ -1224,11 +1224,16 @@ export function isUserArchived(user) {
   return archivedAt > 0 && restoredAt < archivedAt;
 }
 
-export function trackUserDevice(user, req, rawDeviceId = null) {
-  normalizeUserAdminFields(user);
+// Moderation needs this signal before authentication. A denied attempt must
+// not create or refresh a device on the named player's account.
+export function deviceRiskSignal(req, rawDeviceId = null) {
   const source = rawDeviceId || req.headers['x-golf9-device-id'] || req.headers['x-device-id'] || '';
-  if (!source) return null;
-  const deviceHash = persistentCredentialVerifier(source, 'device-risk-signal');
+  return source ? persistentCredentialVerifier(source, 'device-risk-signal') : null;
+}
+
+export function recordUserDevice(user, req, deviceHash) {
+  if (!deviceHash) return;
+  normalizeUserAdminFields(user);
   const platform = ['ios', 'android', 'web'].includes(req.headers['x-golf9-platform'])
     ? req.headers['x-golf9-platform'] : 'unknown';
   const existing = user.knownDevices.find(device => device.deviceHash === deviceHash);
@@ -1239,7 +1244,6 @@ export function trackUserDevice(user, req, rawDeviceId = null) {
     user.knownDevices.push({ deviceHash, platform, firstSeenAt: now(), lastSeenAt: now() });
     if (user.knownDevices.length > 20) user.knownDevices.splice(0, user.knownDevices.length - 20);
   }
-  return deviceHash;
 }
 
 function publicUserForAdmin(user, rankedSeason, extras = {}, competitiveConfig = null, options = {}) {

@@ -118,7 +118,8 @@ export function retentionReport(state, at, env = process.env) {
     tally(user.knownDevices, 'devices', d => aged(d.lastSeenAt, 30));
     const push = user.pushNotifications;
     tally(push?.tokens, 'tokens', t => aged(t.updatedAt, 90));
-    if (push && !push.tokens?.length && Object.keys(push.lastKeys || {}).length) due('pushKeys');
+    // Count the key reset if no token would survive this same pass.
+    if (push && !push.tokens?.some(t => !aged(t.updatedAt, 90)) && Object.keys(push.lastKeys || {}).length) due('pushKeys');
   }
   for (const club of clubs.values()) {
     tally(club.announcements, 'announcements', row => !held('announcement', row.id) && aged(row.createdAt, 90));

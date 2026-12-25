@@ -35,12 +35,19 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             ${{ matrix.package }}/package-lock.json
+            scripts/privacy-stage/package-lock.json
       - name: Install Railway schema for deployment configuration tests
         if: matrix.package == 'server'
         working-directory: .
         run: npm ci --include=dev
       - run: npm ci --include=dev
       - run: npm test
+      - name: Rehearse synthetic account deletion and isolated SQL restore
+        if: matrix.package == 'server'
+        working-directory: scripts/privacy-stage
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Exercise the outage monitor without network calls
         if: matrix.package == 'server'
         run: node ../scripts/check-readiness.cjs --self-test

@@ -243,10 +243,18 @@ test('public policy pages are available for store and social auth review', async
 
     const privacy = await (await fetch(`${baseUrl}/privacy`)).text();
     assert.match(privacy, /Settings &gt; Account and sign-in &gt; Delete My Account/);
+    assert.match(privacy, /including people who are not your friends/);
+    assert.match(privacy, /up to five recent matches/);
     assert.match(privacy, /href="\/account\/delete"/);
     assert.doesNotMatch(privacy, /request deletion at <a href="mailto:/);
 
     const deletion = await (await fetch(`${baseUrl}/account/delete`)).text();
+    for (const page of [privacy, deletion]) {
+      assert.match(page, /If your version does not show/);
+      assert.match(page, /recovery copies have no automatic expiration/);
+    }
+    assert.match(deletion, /href="#fallback-title"/);
+    assert.match(deletion, /id="fallback-title"/);
     assert.match(deletion, /Primary path/);
     assert.match(deletion, /Cannot access the app\?/);
     assert.match(deletion, /Apple, Google, or Facebook/);
@@ -1782,6 +1790,108 @@ test('admin authenticator codes cannot be replayed and repeated MFA failures loc
   }, { SEED_ADMIN_ACCOUNT: '1' });
 });
 
+test('device moderation checks still apply without attributing denied logins to another player', async () => {
+  await withServer(async baseUrl => {
+    const owner = await adminLogin(baseUrl);
+    const target = await json(await fetch(baseUrl + '/auth/signup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Golf9-Device-Id': 'moderated-fixture' },
+      body: JSON.stringify({ displayName: testDisplayName('Target'), password: 'Test9!' + crypto.randomUUID() }),
+    }));
+    const other = await signup(baseUrl, 'Other');
+    await json(await fetch(baseUrl + '/admin/api/users/' + target.user.userId + '/moderation', {
+      method: 'POST', headers: adminHeaders(owner),
+      body: JSON.stringify({ action: 'device_ban', reason: 'Temporary fixture only' }),
+    }));
+    const signIn = deviceId => fetch(baseUrl + '/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Golf9-Device-Id': deviceId },
+      body: JSON.stringify({ displayName: other.user.displayName, password: 'StrongPass9!' }),
+    });
+    assert.equal((await signIn('moderated-fixture')).status, 403);
+    assert.equal((await signIn('allowed-fixture')).status, 200);
+    const profile = await json(await fetch(baseUrl + '/admin/api/users/' + other.user.userId, { headers: adminHeaders(owner) }));
+    assert.equal(profile.user.knownDevices.length, 1);
+  }, { SEED_ADMIN_ACCOUNT: '1', ADMIN_EMAIL_TEST_MODE: '1' });
+});
+
+test('staff role boundaries protect the same ticket, reward, export and session across roles', async () => {
+  await withServer(async baseUrl => {
+    const owner = await adminLogin(baseUrl);
+    const player = await json(await fetch(baseUrl + '/auth/signup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Golf9-Device-Id': 'role-test-device' },
+      body: JSON.stringify({ displayName: testDisplayName('RoleTest'), password: 'Test9!' + crypto.randomUUID() }),
+    }));
+    const id = player.user.userId;
+    const call = (session, route, body) => fetch(baseUrl + '/admin/api/' + route, {
+      method: body ? 'POST' : 'GET', headers: adminHeaders(session),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const reason = 'Isolated role regression';
+    const ticket = await json(await fetch(baseUrl + '/support/public', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: 'potterwell', product: 'potterwell', name: 'Case Fixture',
+        email: 'case-fixture@example.com', category: 'general',
+        subject: 'Private test subject', message: 'Private test description',
+      }),
+    }));
+    const draft = { title: 'Reward preview', message: 'Preview only', reason, targetType: 'one', targetUsers: id, coins: 2 };
+    const before = await json(await call(owner, 'users/' + id));
+    assert.equal(before.user.knownDevices.length, 1);
+    for (const role of ['support', 'moderator', 'readOnly', 'economy']) {
+      const displayName = 'Staff ' + role;
+      const password = 'Test9!' + crypto.randomUUID();
+      const created = await json(await call(owner, 'admins', {
+        displayName, email: role.toLowerCase() + '@example.com', role, temporaryPassword: password, reason,
+      }));
+      assert.equal(created.admin.role, role);
+      const staff = await loginAdminCredentials(baseUrl, { displayName, password });
+      const profile = await json(await call(staff, 'users/' + id));
+      assert.deepEqual(profile.user.knownDevices, []);
+      const audit = await call(staff, 'audit');
+      if (role === 'moderator' || role === 'readOnly') {
+        const entries = (await json(audit)).audit;
+        assert.ok(entries.length);
+        assert.ok(entries.every(entry => !Object.hasOwn(entry, 'details')));
+      } else {
+        assert.equal(audit.status, 403, role);
+      }
+      const tickets = await call(staff, 'support/tickets');
+      if (role === 'economy') {
+        assert.equal(tickets.status, 403);
+      } else {
+        const inbox = await json(tickets);
+        const record = inbox.tickets.find(item => item.publicReference === ticket.reference);
+        assert.ok(record, role);
+        if (role === 'support') {
+          assert.equal(record.contactEmail, 'case-fixture@example.com');
+          assert.equal(record.message, 'Private test description');
+        } else {
+          assert.equal(record.contactEmail, null);
+          assert.doesNotMatch(JSON.stringify(inbox), /case-fixture@|Case Fixture|Private test/);
+        }
+      }
+      assert.equal((await call(staff, 'admins')).status, 403, role);
+      assert.equal((await call(staff, 'early-access/export.csv')).status, 403, role);
+      assert.equal((await call(staff, 'mail/preview', { ...draft, targetType: 'all', targetUsers: undefined })).status, 403, role);
+      const reward = await call(staff, 'mail/preview', draft);
+      if (role === 'economy') {
+        assert.equal((await json(reward)).count, 1);
+      } else {
+        assert.equal(reward.status, 403, role);
+        assert.equal((await call(staff, 'users/' + id + '/coins/adjust', { amount: 2, reason })).status, 403, role);
+        assert.equal((await call(staff, 'users/bulk', { userIds: [id], action: 'grantCoins', amount: 2, reason })).status, 403, role);
+      }
+      const revoke = await json(await call(owner, 'admins/' + created.admin.adminId + '/sessions/revoke', { reason }));
+      assert.equal(revoke.revokedSessions, 1);
+      assert.equal((await call(staff, 'users/' + id)).status, 401, role);
+    }
+    assert.equal((await json(await call(owner, 'mail'))).history.length, 0);
+    const after = await json(await call(owner, 'users/' + id));
+    assert.equal(typeof before.user.currency.coins, 'number');
+    assert.equal(after.user.currency.coins, before.user.currency.coins);
+  }, { SEED_ADMIN_ACCOUNT: '1', PUSH_TEST_MODE: '1', ADMIN_EMAIL_TEST_MODE: '1' });
+});
+
 test('owner admins can manage admin accounts and email recovery unlocks password reset', async () => {
   await withServer(async (baseUrl) => {
     const owner = await adminLogin(baseUrl);
@@ -2727,6 +2837,29 @@ test('room chat supports presets, stickers, and blocks filtered custom messages'
   });
 });
 
+test('private responses forbid HTTP caching and both search routes require authentication', async () => {
+  await withServer(async baseUrl => {
+    const probe = await fetch(baseUrl + '/health', { method: 'HEAD' });
+    assert.equal(probe.status, 200);
+    assert.match(probe.headers.get('content-type'), /^application\/json\b/i);
+    assert.equal(await probe.text(), '');
+    const { token } = await signup(baseUrl, 'Privacy');
+    for (const route of ['/auth/me', '/app/availability', '/players/search', '/clubs/search']) {
+      const response = await fetch(baseUrl + route, { headers: authHeaders(token) });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get('cache-control'), /no-store/);
+    }
+    for (const route of ['/players/search', '/clubs/search']) {
+      const invalid = { method: 'POST', headers: authHeaders(token), body: JSON.stringify({ q: ['bad'] }) };
+      assert.equal((await fetch(baseUrl + route, { method: 'POST' })).status, 401);
+      assert.equal((await fetch(baseUrl + route, invalid)).status, 400);
+      const result = await fetch(baseUrl + route + '?q=ignored', { ...invalid, body: JSON.stringify({ q: '' }) });
+      assert.equal(result.status, 200);
+      assert.match(result.headers.get('cache-control'), /no-store/);
+    }
+  });
+});
+
 test('friends, public profiles, and room invites work end to end', async () => {
   await withServer(async (baseUrl) => {
     const one = await signup(baseUrl, `SocialOne${Date.now()}`);
@@ -2736,6 +2869,11 @@ test('friends, public profiles, and room invites work end to end', async () => {
       headers: authHeaders(one.token),
     }));
     assert.equal(search.players.some(player => player.userId === two.user.userId), true);
+    const bodySearch = await json(await fetch(`${baseUrl}/players/search?q=ignored`, {
+      method: 'POST', headers: authHeaders(one.token),
+      body: JSON.stringify({ q: '  ' + two.user.displayName.slice(0, 8).toUpperCase() + '  ' }),
+    }));
+    assert.deepEqual(bodySearch, search);
     assert.equal(search.players.find(player => player.userId === two.user.userId).cosmetics.tableTheme, undefined);
 
     const requested = await json(await fetch(`${baseUrl}/friends/requests`, {
@@ -3678,6 +3816,10 @@ test('clubs create, search, request, approve, chat, and ignore local matches', a
 
     const searched = await json(await fetch(`${baseUrl}/clubs/search?q=Fairway`, { headers: authHeaders(member.token) }));
     assert.equal(searched.clubs.some(club => club.clubId === created.club.clubId), true);
+    const clubSearch = await json(await fetch(`${baseUrl}/clubs/search`, {
+      method: 'POST', headers: authHeaders(member.token), body: JSON.stringify({ q: '  FAIRWAY ' }),
+    }));
+    assert.deepEqual(clubSearch, searched);
 
     const requested = await json(await fetch(`${baseUrl}/clubs/${created.club.clubId}/requests`, {
       method: 'POST',
