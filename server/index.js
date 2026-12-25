@@ -15,6 +15,7 @@ import { Server } from 'socket.io';
 import { createPostgresStore } from './postgresStore.js';
 import { createGameWebRouter } from './gameWeb.js';
 import { createPushReceipts, removeExpiredRegistration } from './pushReceipts.js';
+import { pushExpiration, ROOM_INVITE_TTL_MS } from './pushDelivery.js';
 import {
   isPublicHostedEnvironment,
   normalizeCredentialVerifier,
@@ -408,7 +409,6 @@ const CHAT_BLOCKED_TERMS = new Set([
   'molest', 'molester', 'nigger', 'nigga', 'kike', 'spic', 'chink', 'gook', 'wetback', 'beaner',
   'coon', 'raghead', 'towelhead', 'paki', 'fag', 'faggot', 'tranny',
 ]);
-const ROOM_INVITE_TTL_MS = 1000 * 60 * 30;
 const SOCIAL_RECENT_LIMIT = 20;
 const CLUB_CHAT_RATE_LIMIT_MS = 1000;
 const MAX_PUSH_TOKENS_PER_USER = 12;
@@ -1317,11 +1317,8 @@ async function sendPublicSupportOpened(ticket, accessToken) {
       to: ticket.contactEmail,
       subject: `${sourceLabel} support case ${ticket.publicReference}`,
       text: [
-        `Hello ${ticket.contactName},`,
-        '',
         `We received your ${sourceLabel} support request.`,
         `Case: ${ticket.publicReference}`,
-        `Subject: ${ticket.subject}`,
         '',
         'Use this private link to follow the case and reply:',
         trackingUrl,
@@ -1468,17 +1465,19 @@ function publicSupportHoneypotFilled(body = {}) {
     .some(value => String(value || '').trim());
 }
 
-async function sendSupportRequesterUpdate(ticket, message, status = null) {
+async function sendSupportRequesterUpdate(ticket, { reply = false } = {}) {
   if (!ticket?.contactEmail || !ticket?.publicReference) return false;
-  const statusLine = status ? `Status: ${status.replaceAll('_', ' ')}` : null;
+  const { status } = ticket;
+  let message = 'Your support case has been updated.';
+  if (reply) message = 'A new reply is available on your support case.';
+  else if (status === 'resolved') message = 'Your support case has been marked resolved. Reply through your private case link if you still need help.';
+  else if (status === 'closed') message = 'Your support case has been closed. This message is your closure receipt.';
   return sendSupportEmailQuietly({
     to: ticket.contactEmail,
     subject: `Update for support case ${ticket.publicReference}`,
     text: [
-      `Hello ${ticket.contactName || ticket.displayName || 'there'},`,
-      '',
-      statusLine,
-      message || 'Your support case has been updated.',
+      `Status: ${status.replaceAll('_', ' ')}`,
+      message,
       '',
       'Use the private tracking link from your original confirmation email to view the conversation or reply.',
       '',
@@ -1507,6 +1506,8 @@ function normalizePushNotifications(user) {
     seen.add(token);
     tokens.push({
       token,
+      ...(typeof raw?.registrationOwner === 'string' && raw.registrationOwner
+        ? { registrationOwner: raw.registrationOwner } : {}),
       deviceId: String(raw?.deviceId || '').trim(),
       platform: normalizePushPlatform(raw?.platform),
       createdAt: Number(raw?.createdAt || Date.now()) || Date.now(),
@@ -1528,7 +1529,7 @@ function normalizePushNotifications(user) {
   return user.pushNotifications;
 }
 
-function upsertPushToken(user, body = {}) {
+function upsertPushToken(user, session, body = {}) {
   const token = normalizePushTokenValue(body.expoPushToken || body.pushToken || body.token);
   if (!token) return { error: 'Invalid Expo push token.' };
   const now = Date.now();
@@ -1537,8 +1538,11 @@ function upsertPushToken(user, body = {}) {
   const push = normalizePushNotifications(user);
   const existing = push.tokens.find(item => item.token === token);
   push.tokens = push.tokens.filter(item => item.token !== token && (!deviceId || item.deviceId !== deviceId));
+  // A private, non-credential reference. Never store a login token in a push record.
+  session.registrationOwner ||= crypto.randomUUID();
   push.tokens.unshift({
     token,
+    registrationOwner: session.registrationOwner,
     deviceId,
     platform,
     createdAt: existing?.createdAt || now,
@@ -1574,6 +1578,7 @@ async function postExpoPush(path, payload) {
   if (EXPO_ACCESS_TOKEN) headers.Authorization = `Bearer ${EXPO_ACCESS_TOKEN}`;
   const response = await fetch(EXPO_PUSH_URL + path, {
     method: 'POST',
+    redirect: 'error',
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
@@ -1593,7 +1598,7 @@ const pushReceipts = createPushReceipts({
 });
 let nextPushReceiptCheck = 0;
 
-async function sendQueuedPush(user, payload) {
+async function sendQueuedPush(user, payload, expiration) {
   const push = normalizePushNotifications(user);
   const tokens = push.tokens.slice();
   if (!tokens.length) return;
@@ -1603,6 +1608,7 @@ async function sendQueuedPush(user, payload) {
     title: payload.title,
     body: payload.body,
     data: { type: payload.type },
+    expiration,
     priority: 'high',
     channelId: 'game-alerts',
   }));
@@ -1619,6 +1625,8 @@ function queuePushToUser(userId, payload) {
   if (!visiblePlayer(user)) return false;
   const push = normalizePushNotifications(user);
   if (!push.tokens.length) return false;
+  const expiration = pushExpiration(payload.type, payload.expiresAt);
+  if (!expiration) return false;
   const keyName = payload.keyName || payload.type || 'notification';
   if (payload.dedupeKey) {
     const previous = push.lastKeys[keyName];
@@ -1626,7 +1634,7 @@ function queuePushToUser(userId, payload) {
     push.lastKeys[keyName] = digest;
     if (previous === digest) return false;
   }
-  sendQueuedPush(user, payload).catch(() => {
+  sendQueuedPush(user, payload, expiration).catch(() => {
     pushReceipts.sendFailed();
     console.error('Expo push request failed. Check Notifications & Support in Admin Health.');
   });
@@ -2289,7 +2297,7 @@ async function verifyFacebookProfile(body = {}) {
   const debugUrl = new URL('https://graph.facebook.com/debug_token');
   debugUrl.searchParams.set('input_token', accessToken);
   debugUrl.searchParams.set('access_token', appToken);
-  const debugRes = await fetch(debugUrl, { signal: AbortSignal.timeout(10_000) });
+  const debugRes = await fetch(debugUrl, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
   const debug = await debugRes.json().catch(() => ({}));
   const data = debug.data || {};
   if (!debugRes.ok || !data.is_valid || String(data.app_id || '') !== FACEBOOK_APP_ID || !data.user_id) {
@@ -2307,12 +2315,16 @@ async function verifyFacebookProfile(body = {}) {
 
 async function verifySocialProfile(provider, body = {}, purpose = 'login', userId = null) {
   if (!socialProviderEnabled(provider)) throw new Error(`${providerLabel(provider)} login is not configured.`);
-  if (provider === 'apple' || (provider === 'facebook' && (body.idToken || body.challengeId))) {
-    if (SOCIAL_AUTH_TEST_MODE && !body.challengeId) return mockSocialProfile(provider, body);
-    try { return await providerAuth.verify(provider, body, purpose, userId); }
-    catch { throw new Error('Sign-in expired or could not be verified. Please start again.'); }
+  try {
+    if (provider === 'apple' || (provider === 'facebook' && (body.idToken || body.challengeId))) {
+      if (SOCIAL_AUTH_TEST_MODE && !body.challengeId) return mockSocialProfile(provider, body);
+      return await providerAuth.verify(provider, body, purpose, userId);
+    }
+    return await (provider === 'google' ? verifyGoogleProfile(body) : verifyFacebookProfile(body));
+  } catch {
+    // Verification libraries may include the credential or its claims in the error.
+    throw new Error('Sign-in expired or could not be verified. Please start again.');
   }
-  return provider === 'google' ? verifyGoogleProfile(body) : verifyFacebookProfile(body);
 }
 
 function createSocialUser(profile, displayName) {
@@ -3380,6 +3392,7 @@ function maybeSendTurnPush(room) {
   if (foreground || (foreground == null && connected)) return;
   const key = `${room.code}:${game.round}:${game.turnSerial || 0}:${activePlayer.userId}`;
   queueConfiguredPushToUser(activePlayer.userId, 'turn', {
+    expiresAt: game.turnEndsAt,
     keyName: 'turn',
     dedupeKey: key,
   });
@@ -4678,7 +4691,8 @@ app.get('/privacy', (_req, res) => sendLegalPage(res, 'Privacy Policy', [
     body: [
       'Nine Below collects the information needed to run the game, protect accounts, and keep online matches working. This can include your display name, generated user ID, password hash for direct sign-in, linked Google, Facebook, or Apple account identifiers, invite or tester status, friends, clubs, gameplay history, scores, rankings, virtual currency, cosmetics, chat messages, support requests, and moderation records.',
       'When signed in, Solo and Pass &amp; Play results can sync automatically when you reconnect. Scores and player labels may be sent with the result. Use nicknames rather than real names. New Pass &amp; Play results use generic guest labels in server history.',
-      'We may also collect IP addresses, device or browser details, installation identifiers, server logs, crash details, notification push tokens, notification preferences and connection events to secure the service and troubleshoot bugs. If you turn on alerts, we use Expo and the platform delivery service (Apple or Firebase) to send them. Turn alerts can be switched off in Settings on each device.',
+      'We may also collect IP addresses, device or browser details, installation identifiers, server logs, crash details, notification push tokens, notification preferences and connection events to secure the service and troubleshoot bugs.',
+      'For alerts, Expo processes your app and installation identifiers and a device token. Expo and Apple or Google Firebase process the notification text to deliver it. Turn alerts can be switched off in Settings on each device. A notification already on its way may still arrive. Switching off alerts or deleting a player does not itself erase identifiers held by delivery providers.',
     ],
   },
   {
@@ -4699,6 +4713,7 @@ app.get('/privacy', (_req, res) => sendLegalPage(res, 'Privacy Policy', [
   {
     title: 'Sharing',
     body: [
+      'If you open a support case on our website, we email you a private link. Anyone with the link can read the case and reply, so do not forward it. New email notices tell you when a reply is available without copying the reply text. Our mail provider processes the recipient address and email contents. Copies may remain in mailboxes and backups.',
       'We do not sell personal information. We share information only when needed to operate Nine Below, such as with hosting, database, app-store, authentication, and infrastructure providers, or when required by law or necessary to protect the game and its players.',
       'Other signed-in players, including people who are not your friends, can search by display name and view your profile. They can see your player ID, display name, avatar, club, rank, achievements, stats, whether you are online or in a room, and the scores and times of up to five recent matches. Choose a display name you are comfortable sharing. Other players in a chat can see the messages you send there.',
     ],
@@ -6156,12 +6171,7 @@ app.patch('/admin/api/support/tickets/:ticketId', requireAdmin(adminStore, 'supp
     { previousStatus: result.previousStatus, status: result.ticket.status, assignedAdminId: result.ticket.assignedAdminId });
   saveStore();
   if (result.previousStatus !== result.ticket.status && result.ticket.publicAccessEnabled) {
-    const statusMessage = result.ticket.status === 'resolved'
-      ? 'Your support case has been marked resolved. Reply through your private case link if you still need help.'
-      : result.ticket.status === 'closed'
-        ? 'Your support case has been closed. This message is your closure receipt.'
-        : `Your support case is now ${String(result.ticket.status).replaceAll('_', ' ')}.`;
-    await sendSupportRequesterUpdate(notificationTicket, statusMessage, result.ticket.status);
+    await sendSupportRequesterUpdate(notificationTicket);
   }
   return res.json(result);
 });
@@ -6180,7 +6190,7 @@ app.post('/admin/api/support/tickets/:ticketId/notes', requireAdmin(adminStore, 
   writeAudit(adminStore, req, req.admin.admin, 'admin.support.ticket.note', { ticketId: req.params.ticketId }, { public: isPublic });
   saveStore();
   if (isPublic && result.ticket.publicAccessEnabled) {
-    await sendSupportRequesterUpdate(notificationTicket, req.body?.note, result.ticket.status);
+    await sendSupportRequesterUpdate(notificationTicket, { reply: true });
   }
   return res.json(result);
 });
@@ -7410,6 +7420,13 @@ app.post('/auth/social/link', requireAuth, socialAuthRateLimit, providerRoute(as
 }));
 
 app.post('/auth/logout', requireAuth, (req, res) => {
+  // The separate /push/unregister may not arrive. A newer sign-in can already
+  // own the same installation, so never clear by device or user alone here.
+  const owner = req.auth.session.registrationOwner;
+  if (owner) {
+    const push = normalizePushNotifications(req.auth.user);
+    push.tokens = push.tokens.filter(item => item.registrationOwner !== owner);
+  }
   sessions.delete(req.auth.session.token);
   saveStore();
   return res.json({ ok: true });
@@ -7524,7 +7541,7 @@ app.post('/mail/feedback', requireAuth, authenticatedSupportRateLimit, (req, res
 });
 
 app.post('/push/register', requireAuth, (req, res) => {
-  const result = upsertPushToken(req.auth.user, req.body || {});
+  const result = upsertPushToken(req.auth.user, req.auth.session, req.body || {});
   if (result.error) return res.status(400).json({ error: result.error });
   for (const user of users.values()) {
     if (user.userId === req.auth.user.userId) continue;
@@ -8470,6 +8487,7 @@ app.post('/rooms/:code/invites', requireAuth, requireFeature('social'), (req, re
   saveStore();
   emitSocialUpdate(target.userId);
   queueConfiguredPushToUser(target.userId, 'roomInvite', {
+    expiresAt: invite.expiresAt,
     keyName: 'roomInvite',
     dedupeKey: invite.id,
   });

@@ -1,12 +1,40 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { createLocalJWKSet, exportJWK, exportSPKI, generateKeyPair, SignJWT } from 'jose';
+import { OAuth2Client } from 'google-auth-library';
 import { createProviderAuth, providerReadiness, pruneProviderTransactions, APPLE_MOBILE_RETURN_URL } from '../providerAuth.js';
 import { decryptEarlyAccessContact } from '../earlyAccess.js';
 
 const signing = await generateKeyPair('RS256', { extractable: true });
 const publicJwk = await exportJWK(signing.publicKey);
+test('Google ID verification only requests public certificates and reuses the cached response', async () => {
+  const client = new OAuth2Client();
+  const audience = 'offline-client.example.test';
+  const idToken = await new SignJWT({ sub: 'synthetic-player', email: 'player@example.test' })
+    .setProtectedHeader({ alg: 'RS256', kid: 'offline' })
+    .setIssuer('https://accounts.google.com').setAudience(audience)
+    .setIssuedAt().setExpirationTime('5m').sign(signing.privateKey);
+  const requests = [];
+  client.transporter.request = async options => {
+    requests.push(options);
+    return { data: { offline: await exportSPKI(signing.publicKey) }, headers: new Headers({ 'cache-control': 'max-age=600' }) };
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ticket = await client.verifyIdToken({ idToken, audience: [audience] });
+    assert.equal(ticket.getPayload().sub, 'synthetic-player');
+  }
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(String(request.url), 'https://www.googleapis.com/oauth2/v1/certs');
+  assert.equal(request.method ?? 'GET', 'GET');
+  assert.equal(request.data, undefined);
+  assert.equal(request.body, undefined);
+  assert.equal(request.params, undefined);
+  assert.equal(new Headers(request.headers).has('authorization'), false);
+  assert.equal(JSON.stringify(request).includes(idToken), false);
+});
+
 const keys = createLocalJWKSet({ keys: [{ ...publicJwk, kid: 'test-key', alg: 'RS256' }] });
 const privateKey = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const env = {
@@ -30,6 +58,7 @@ function fixture(overrides = {}) {
     env, records, now: () => clock, appleKeys: keys, facebookKeys: keys,
     save: async () => { persisted = structuredClone(records); },
     fetchImpl: async (url, options) => {
+      assert.equal(options.redirect, 'error');
       requests.push({ url, body: options.body });
       if (url.endsWith('/revoke')) return { ok: true };
       const record = records.find(item => item.status === 'verifying');

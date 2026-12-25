@@ -56,6 +56,37 @@ test('only successful sign-ins contribute to device history across a restart', {
   assert.notEqual(devices[0].deviceHash, devices[1].deviceHash);
 });
 
+test('push ownership survives restarts; logout without unregister leaves the other phone alone', { timeout: 60000 }, async t => {
+  const { start, stop, request, call, database } = await isolatedServer(t);
+  const identity = { displayName: 'PushSessions', password: 'Fixture9!' + randomBytes(8).toString('hex') };
+  await start();
+  const a = await call('/auth/signup', identity);
+  const b = await call('/auth/login', identity);
+  const registrations = async () => (await database.query(
+    'SELECT data FROM golf9_users WHERE user_id = $1', [a.user.userId])).rows[0]?.data?.pushNotifications?.tokens ?? [];
+  for (const [deviceId, session] of [['left', a], ['right', b]]) {
+    const reply = await call('/push/register', {
+      deviceId, expoPushToken: 'ExponentPushToken[fixture-' + deviceId + ']', platform: 'ios',
+      registrationOwner: 'ignored-input',
+    }, session.token);
+    assert.deepEqual(Object.keys(reply).sort(), ['ok', 'pushTokenCount']);
+  }
+  await until(async () => (await registrations()).length === 2, 'both phones');
+  const owners = (await registrations()).map(r => r.registrationOwner);
+  assert.equal(new Set(owners).size, 2);
+  assert.ok(owners.every(id => id && !['ignored-input', a.token, b.token].includes(id)));
+  await stop();
+  await start();
+  await call('/auth/logout', {}, a.token);
+  await until(async () => (await registrations()).length === 1, 'logout fallback');
+  await stop();
+  await start();
+  assert.equal((await request('/auth/me', undefined, a.token)).status, 401);
+  assert.equal((await request('/auth/me', undefined, b.token)).status, 200);
+  assert.deepEqual((await registrations()).map(item => item.deviceId), ['right']);
+  await stop();
+});
+
 test('web deletion across two sessions and a shared phone leaves other players intact', { timeout: 90000 }, async t => {
   const { start, stop, request, call, database, env } = await isolatedServer(t, { mockSocial: true });
   const identity = { displayName: 'MockOne', password: 'Fixture9!' + randomBytes(8).toString('hex') };
