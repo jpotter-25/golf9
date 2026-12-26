@@ -85,10 +85,35 @@ test('critical auth saves cancel debounce, serialize current snapshots, and prop
   assert.deepEqual(snapshots, [{ revision: 2 }, { revision: 2 }]);
   assert.equal(store.pendingSave, null);
   assert.equal(store.pendingStateFactory, null);
-  store.save = async () => { throw Object.assign(new Error('write failed'), { code: 'TEST_WRITE_FAILURE' }); };
+  store.save = async () => { throw Object.assign(new Error('write failed'), { code: '40001' }); };
   await assert.rejects(store.saveCritical(() => ({})), /write failed/);
   await store.lastSave;
-  assert.equal(store.lastSaveErrorCode, 'TEST_WRITE_FAILURE');
+  assert.equal(store.lastSaveErrorCode, '40001');
+});
+
+test('background failures keep only safe operational codes, never SQL details or callback errors', async t => {
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  const failure = Object.assign(new Error('private-fixture connection'), {
+    code: '23514', detail: 'private-fixture user row', query: 'private-fixture request',
+  });
+  const store = new PostgresStore({ query: async () => { throw failure; } }, {
+    onFatalSaveError: () => { throw new Error('private-fixture callback'); },
+  });
+  store.save = async () => { throw failure; };
+  store.scheduleSave(() => ({}));
+  await store.flush();
+  assert.equal(store.lastSaveErrorCode, '23514');
+  store.recordSaveFailure({ code: 'WRITER_SESSION_LOST' });
+  assert.equal(logged.length, 2);
+  assert.ok(logged.every(args => args.every(value => typeof value === 'string')));
+  assert.match(JSON.stringify(logged), /23514/);
+  assert.doesNotMatch(JSON.stringify(logged), /private-fixture/);
+  failure.code = 'private-fixture@invalid.test';
+  store.recordSaveFailure(failure);
+  assert.equal(store.lastSaveErrorCode, 'DATABASE_SAVE_FAILED');
+  assert.equal((await store.healthCheck()).errorCode, 'DATABASE_QUERY_FAILED');
+  assert.doesNotMatch(JSON.stringify(store.runtimeStatus()), /private-fixture/);
 });
 
 test('background saves coalesce while blocked and snapshot the latest state when execution starts', async () => {

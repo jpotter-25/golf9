@@ -12,7 +12,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { createProviderAuth, pruneProviderTransactions } from './providerAuth.js';
 import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
-import { createPostgresStore } from './postgresStore.js';
+import { createPostgresStore, persistenceErrorCode } from './postgresStore.js';
 import { createGameWebRouter } from './gameWeb.js';
 import { createPushReceipts, removeExpiredRegistration } from './pushReceipts.js';
 import { pushExpiration, ROOM_INVITE_TTL_MS } from './pushDelivery.js';
@@ -690,6 +690,9 @@ const listeningServers = [server];
 const users = new Map();
 /** @type {Map<string, { token: string; userId: string; expiresAt: number }>} */
 const sessions = new Map();
+// In-memory only. Resolve private registration references without storing a
+// login token in push data or scanning every session for each notification.
+const pushOwners = new Map();
 /** @type {Array<{ resultId: string; completedAt: number; roomCode: string; round: number; totalRounds: number; players: Array<{ userId: string; displayName: string; total: number; won: boolean }> }>} */
 const results = [];
 /** @type {Map<string, any>} */
@@ -1492,6 +1495,7 @@ function renderPushTemplate(template, data = {}) {
 }
 
 function normalizePushNotifications(user) {
+  const now = Date.now();
   const existing = user.pushNotifications && typeof user.pushNotifications === 'object' ? user.pushNotifications : {};
   const sourceTokens = Array.isArray(existing.tokens)
     ? existing.tokens
@@ -1503,6 +1507,11 @@ function normalizePushNotifications(user) {
   for (const raw of sourceTokens) {
     const token = normalizePushTokenValue(raw?.expoPushToken || raw?.token || raw);
     if (!token || seen.has(token)) continue;
+    // Keep compatibility with registrations predating session ownership.
+    if (raw?.registrationOwner) {
+      const owner = pushOwners.get(raw.registrationOwner);
+      if (!owner || owner.userId !== user.userId || !(owner.expiresAt > now)) continue;
+    }
     seen.add(token);
     tokens.push({
       token,
@@ -1529,6 +1538,13 @@ function normalizePushNotifications(user) {
   return user.pushNotifications;
 }
 
+function canReplaceRegistration(item, session) {
+  const owner = pushOwners.get(item.registrationOwner);
+  // A later login can opt out by installation even without a cached token.
+  // Otherwise prefer the current owner, including ties in the server clock.
+  return !owner || owner === session || session.authenticatedAt > owner.authenticatedAt;
+}
+
 function upsertPushToken(user, session, body = {}) {
   const token = normalizePushTokenValue(body.expoPushToken || body.pushToken || body.token);
   if (!token) return { error: 'Invalid Expo push token.' };
@@ -1536,10 +1552,25 @@ function upsertPushToken(user, session, body = {}) {
   const deviceId = String(body.deviceId || '').trim();
   const platform = normalizePushPlatform(body.platform);
   const push = normalizePushNotifications(user);
+  // Check before changing either account. A delayed refresh must not reclaim
+  // the same device on this account, or the same token on a shared phone.
+  const transfers = [];
+  if (push.tokens.some(item => (item.token === token || (deviceId && item.deviceId === deviceId))
+    && !canReplaceRegistration(item, session))) return { status: 409, error: 'Push registration has changed.' };
+  for (const other of users.values()) {
+    if (other === user) continue;
+    const previous = normalizePushNotifications(other);
+    const match = previous.tokens.find(item => item.token === token);
+    if (!match) continue;
+    if (!canReplaceRegistration(match, session)) return { status: 409, error: 'Push registration has changed.' };
+    transfers.push(previous);
+  }
+  for (const previous of transfers) previous.tokens = previous.tokens.filter(item => item.token !== token);
   const existing = push.tokens.find(item => item.token === token);
   push.tokens = push.tokens.filter(item => item.token !== token && (!deviceId || item.deviceId !== deviceId));
   // A private, non-credential reference. Never store a login token in a push record.
   session.registrationOwner ||= crypto.randomUUID();
+  pushOwners.set(session.registrationOwner, session);
   push.tokens.unshift({
     token,
     registrationOwner: session.registrationOwner,
@@ -1549,18 +1580,17 @@ function upsertPushToken(user, session, body = {}) {
     updatedAt: now,
   });
   push.tokens = push.tokens.slice(0, MAX_PUSH_TOKENS_PER_USER);
-  return { token, pushTokenCount: push.tokens.length };
+  return { pushTokenCount: push.tokens.length };
 }
 
-function removePushToken(user, body = {}) {
+function removePushToken(user, session, body = {}) {
   const token = normalizePushTokenValue(body.expoPushToken || body.pushToken || body.token);
   const deviceId = String(body.deviceId || '').trim();
   const push = normalizePushNotifications(user);
   if (!token && !deviceId) return { error: 'A push token or device ID is required.' };
   push.tokens = push.tokens.filter(item => {
-    if (token && item.token === token) return false;
-    if (deviceId && item.deviceId === deviceId) return false;
-    return true;
+    if (!(token && item.token === token) && !(deviceId && item.deviceId === deviceId)) return true;
+    return !canReplaceRegistration(item, session);
   });
   return { pushTokenCount: push.tokens.length };
 }
@@ -1735,6 +1765,7 @@ function normalizeAccountDeletionRequests(entries, now = Date.now()) {
 function applyStoreState(parsed = {}) {
   users.clear();
   sessions.clear();
+  pushOwners.clear();
   results.splice(0, results.length);
   mailEntries.splice(0, mailEntries.length);
   accountDeletionRequests.splice(0, accountDeletionRequests.length);
@@ -1785,13 +1816,16 @@ function applyStoreState(parsed = {}) {
     const normalized = normalizeClub(club, Date.now(), rankedSeason);
     if (normalized.clubId) clubs.set(normalized.clubId, normalized);
   }
-  for (const user of parsed.users || []) users.set(user.userId, normalizeUserRecord(user));
+  // Rebuild ownership before normalizing users, including after handoff.
   for (const session of parsed.sessions || []) {
     if (session.expiresAt > Date.now()) {
       const token = normalizeCredentialVerifier(session.token, 'player-session');
-      sessions.set(token, { ...session, token, authenticatedAt: Number(session.authenticatedAt) || null });
+      const current = { ...session, token, authenticatedAt: Number(session.authenticatedAt) || null };
+      sessions.set(token, current);
+      if (current.registrationOwner) pushOwners.set(current.registrationOwner, current);
     }
   }
+  for (const user of parsed.users || []) users.set(user.userId, normalizeUserRecord(user));
   results.push(...(parsed.results || []));
   mailEntries.push(...normalizeMailEntries(parsed.mailEntries || []));
   accountDeletionRequests.push(...normalizeAccountDeletionRequests(parsed.accountDeletionRequests || []));
@@ -2151,8 +2185,6 @@ async function deletePlayerAccount(user, req, source = 'authenticated') {
   const roomCleanup = removeDeletedUserRooms(userId);
   if (roomCleanup.error) return roomCleanup;
 
-  normalizePushNotifications(user);
-  user.pushNotifications.tokens = [];
   revokeUserSessions(userId);
   rankedQueue.delete(userId);
   removeDeletedUserSocialReferences(userId);
@@ -3171,14 +3203,21 @@ function activePlayerAccounts() {
   return [...users.values()].filter(visiblePlayer);
 }
 
+function dropSession(session) {
+  sessions.delete(session.token);
+  if (session.registrationOwner) pushOwners.delete(session.registrationOwner);
+}
+
 function revokeUserSessions(userId) {
   let revoked = 0;
-  sessions.forEach((session, token) => {
+  sessions.forEach(session => {
     if (session.userId === userId) {
-      sessions.delete(token);
+      dropSession(session);
       revoked += 1;
     }
   });
+  const user = users.get(userId);
+  if (user) normalizePushNotifications(user).tokens = [];
   return revoked;
 }
 
@@ -3187,7 +3226,7 @@ function authenticateToken(token) {
   const storedToken = persistentCredentialVerifier(token, 'player-session');
   const session = sessions.get(storedToken);
   if (!session || session.expiresAt <= Date.now()) {
-    if (session) sessions.delete(storedToken);
+    if (session) dropSession(session);
     return null;
   }
   const user = users.get(session.userId);
@@ -5773,7 +5812,6 @@ app.post('/admin/api/users/bulk', requireAdmin(adminStore), (req, res) => {
         user.adminArchive.restoredByName = null;
         user.adminArchive.restoreReason = null;
         const revokedSessions = revokeUserSessions(user.userId);
-        normalizePushNotifications(user).tokens = [];
         rankedQueue.delete(user.userId);
         io.to(`user:${user.userId}`).emit('account:archived', { archivedAt: user.adminArchive.archivedAt });
         resultsOut.push(bulkActionResult(item.id, user, { wasArchived, revokedSessions }));
@@ -5921,9 +5959,7 @@ app.post('/admin/api/users/:userId/password-reset', requireAdmin(adminStore, 'us
   user.salt = credentials.salt;
   user.passwordHash = credentials.passwordHash;
   user.forcePasswordChange = true;
-  sessions.forEach((session, token) => {
-    if (session.userId === user.userId) sessions.delete(token);
-  });
+  revokeUserSessions(user.userId);
   writeAudit(adminStore, req, req.admin.admin, 'admin.users.password.reset', { userId: user.userId }, { reason });
   saveStore();
   return res.json({ ok: true, temporaryPassword });
@@ -5934,13 +5970,7 @@ app.post('/admin/api/users/:userId/sessions/revoke', requireAdmin(adminStore, 'u
   if (!user) return res.status(404).json({ error: 'Player not found.' });
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Reason is required.' });
-  let revoked = 0;
-  sessions.forEach((session, token) => {
-    if (session.userId === user.userId) {
-      sessions.delete(token);
-      revoked += 1;
-    }
-  });
+  const revoked = revokeUserSessions(user.userId);
   writeAudit(adminStore, req, req.admin.admin, 'admin.users.sessions.revoke', { userId: user.userId }, { reason, revoked });
   saveStore();
   return res.json({ ok: true, revoked });
@@ -5963,7 +5993,6 @@ app.post('/admin/api/users/:userId/archive', requireAdmin(adminStore, 'users:wri
   user.adminArchive.restoredByName = null;
   user.adminArchive.restoreReason = null;
   const revokedSessions = revokeUserSessions(user.userId);
-  normalizePushNotifications(user).tokens = [];
   rankedQueue.delete(user.userId);
   io.to(`user:${user.userId}`).emit('account:archived', { archivedAt: user.adminArchive.archivedAt });
   writeAudit(adminStore, req, req.admin.admin, 'admin.users.archive', { userId: user.userId }, { reason, wasArchived, revokedSessions });
@@ -7419,18 +7448,14 @@ app.post('/auth/social/link', requireAuth, socialAuthRateLimit, providerRoute(as
   return res.json({ user: safeUser(req.auth.user) });
 }));
 
-app.post('/auth/logout', requireAuth, (req, res) => {
+app.post('/auth/logout', requireAuth, providerRoute(async (req, res) => {
   // The separate /push/unregister may not arrive. A newer sign-in can already
   // own the same installation, so never clear by device or user alone here.
-  const owner = req.auth.session.registrationOwner;
-  if (owner) {
-    const push = normalizePushNotifications(req.auth.user);
-    push.tokens = push.tokens.filter(item => item.registrationOwner !== owner);
-  }
-  sessions.delete(req.auth.session.token);
-  saveStore();
+  dropSession(req.auth.session);
+  normalizePushNotifications(req.auth.user);
+  await persistCriticalState();
   return res.json({ ok: true });
-});
+}));
 
 app.delete('/auth/account', requireAuth, accountDeletionRateLimit, providerRoute(async (req, res) => {
   const activeRoom = activePlayingRoomForUser(req.auth.user.userId);
@@ -7507,7 +7532,7 @@ app.post('/mail/:mailId/claim', requireAuth, requireFeature('inbox'), async (req
       }
     } catch (error) {
       if (error?.code === 'STALE_STATE_WRITE') return res.status(503).json({ error: 'This server instance is no longer the active writer. Retry shortly.' });
-      console.error('Mail reward claim failed:', String(error?.code || 'DATABASE_CLAIM_FAILED'));
+      console.error('Mail reward claim failed:', persistenceErrorCode(error?.code, 'DATABASE_CLAIM_FAILED'));
       return res.status(503).json({ error: 'Mail rewards are temporarily unavailable. Try again shortly.' });
     }
   } else {
@@ -7540,24 +7565,21 @@ app.post('/mail/feedback', requireAuth, authenticatedSupportRateLimit, (req, res
   return res.status(201).json(result);
 });
 
-app.post('/push/register', requireAuth, (req, res) => {
+app.post('/push/register', requireAuth, providerRoute(async (req, res) => {
   const result = upsertPushToken(req.auth.user, req.auth.session, req.body || {});
-  if (result.error) return res.status(400).json({ error: result.error });
-  for (const user of users.values()) {
-    if (user.userId === req.auth.user.userId) continue;
-    const push = normalizePushNotifications(user);
-    push.tokens = push.tokens.filter(item => item.token !== result.token);
-  }
-  saveStore();
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  // A shared device can move between players. Do not acknowledge the new
+  // destination before both sides of that transfer are committed together.
+  await persistCriticalState();
   return res.json({ ok: true, pushTokenCount: result.pushTokenCount });
-});
+}));
 
-app.post('/push/unregister', requireAuth, (req, res) => {
-  const result = removePushToken(req.auth.user, req.body || {});
+app.post('/push/unregister', requireAuth, providerRoute(async (req, res) => {
+  const result = removePushToken(req.auth.user, req.auth.session, req.body || {});
   if (result.error) return res.status(400).json({ error: result.error });
-  saveStore();
+  await persistCriticalState();
   return res.json({ ok: true, pushTokenCount: result.pushTokenCount });
-});
+}));
 
 app.get('/social/me', requireAuth, requireFeature('social'), (req, res) => res.json({ social: socialSummary(req.auth.user) }));
 
@@ -9031,7 +9053,7 @@ const maintenanceTimer = setInterval(async () => {
     }
   }
   if (persistenceWriterReady && !retention.running && !retention.retry) void processEarlyAccessEmailQueue();
-  for (const [token, session] of sessions) if (session.expiresAt <= now) sessions.delete(token);
+  for (const session of sessions.values()) if (session.expiresAt <= now) dropSession(session);
   for (const [code, room] of rooms) {
     expireRoomChat(room, now);
     const gameChanged = resolveRoomExpiredTimers(room);
@@ -9119,7 +9141,7 @@ function scheduleRailwayWriterHandoff() {
       persistenceWriterReady = false;
       storeLoadError = error;
       console.error('Railway persistence writer handoff failed; exiting for a clean replacement.', {
-        code: safeHealthErrorCode(error?.code),
+        code: persistenceErrorCode(error?.code),
       });
       setTimeout(() => process.exit(1), 100).unref();
     } finally {
@@ -9131,7 +9153,7 @@ function scheduleRailwayWriterHandoff() {
 
 async function initializePersistence() {
   if (IS_PRODUCTION && !postgresStore && !ALLOW_UNSAFE_JSON_IN_PRODUCTION) {
-    throw new Error('DATABASE_URL is required in production. Set ALLOW_JSON_STORE_IN_PRODUCTION=1 only for an emergency temporary fallback.');
+    throw Object.assign(new Error('DATABASE_URL is required in production.'), { code: 'DATABASE_URL_REQUIRED' });
   }
 
   try {
@@ -9152,7 +9174,7 @@ async function initializePersistence() {
   } catch (error) {
     storeReady = false;
     storeLoadError = error;
-    console.error('Nine Below persistence failed to load:', error);
+    console.error('Nine Below persistence failed to load:', persistenceErrorCode(error?.code));
     if (!IS_PRODUCTION || ALLOW_UNSAFE_JSON_IN_PRODUCTION) {
       console.warn('Falling back to local JSON store after persistence failure.');
       loadJsonStore();
@@ -9206,6 +9228,7 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 startServer().catch(error => {
-  console.error('Failed to start Nine Below server:', error);
+  console.error('Failed to start Nine Below server:', error?.code === 'DATABASE_URL_REQUIRED'
+    ? 'DATABASE_URL is required in production.' : persistenceErrorCode(error?.code, 'STARTUP_FAILED'));
   process.exit(1);
 });

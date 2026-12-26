@@ -87,6 +87,166 @@ test('push ownership survives restarts; logout without unregister leaves the oth
   await stop();
 });
 
+test('expired sessions stop their own alerts across a cold start, not the second phone', { timeout: 60000 }, async t => {
+  const { start, stop, request, call, database } = await isolatedServer(t);
+  const identity = { displayName: 'AlertExpiry', password: 'Fixture9!' + randomBytes(8).toString('hex') };
+  await start();
+  const first = await call('/auth/signup', identity);
+  const second = await call('/auth/login', identity);
+  for (const [deviceId, session] of [['first', first], ['second', second]]) {
+    await call('/push/register', { deviceId, expoPushToken: 'ExpoPushToken[fixture-' + deviceId + ']' }, session.token);
+  }
+  const registrations = async () => (await database.query(
+    "SELECT data #> '{pushNotifications,tokens}' AS items FROM golf9_users WHERE user_id = $1",
+    [first.user.userId])).rows[0]?.items ?? [];
+  await until(async () => (await registrations()).length === 2, 'registration commit');
+  await stop();
+  const owner = (await registrations()).find(item => item.deviceId === 'first').registrationOwner;
+  const result = await database.query(`UPDATE golf9_sessions SET data = data || '{"expiresAt":1}'::jsonb
+    WHERE data->>'registrationOwner' = $1`, [owner]);
+  assert.equal(result.affectedRows, 1);
+  await start();
+  assert.equal((await request('/auth/me', undefined, first.token)).status, 401);
+  assert.equal((await request('/auth/me', undefined, second.token)).status, 200);
+  assert.equal((await call('/push/unregister', { deviceId: 'absent' }, second.token)).pushTokenCount, 1);
+  await until(async () => (await registrations()).length === 1, 'expired registration cleanup');
+  await stop();
+  assert.deepEqual((await registrations()).map(item => item.deviceId), ['second']);
+});
+
+test('shared-phone transfer survives shutdown immediately after registration succeeds', { timeout: 60000 }, async t => {
+  const { start, stop, call, request, database, env } = await isolatedServer(t);
+  const credentials = { password: 'Fixture9!' + randomBytes(8).toString('hex') };
+  const phone = { deviceId: 'fixture-shared', expoPushToken: 'ExpoPushToken[fixture-handoff]', platform: 'android' };
+  await start();
+  const a = await call('/auth/signup', { ...credentials, displayName: 'PriorPlayer' });
+  const b = await call('/auth/signup', { ...credentials, displayName: 'NewPlayer' });
+  const recipients = async () => (await database.query(`SELECT user_id AS id FROM golf9_users
+    WHERE data #>> '{pushNotifications,tokens,0,token}' = $1`, [phone.expoPushToken])).rows.map(r => r.id);
+  await call('/push/register', phone, a.token);
+  await until(async () => (await recipients())[0] === a.user.userId, 'first player enrollment');
+  await stop();
+  env.DATABASE_SAVE_DEBOUNCE_MS = '30000';
+  await start();
+  await call('/push/register', phone, b.token);
+  await stop();
+  assert.deepEqual(await recipients(), [b.user.userId]);
+  await start();
+  assert.equal((await request('/push/register', phone, a.token)).status, 409);
+  await call('/push/unregister', phone, a.token);
+  await stop();
+  assert.deepEqual(await recipients(), [b.user.userId]);
+});
+
+test('success for logout and opt-out requires committed removal, not a scheduled save', { timeout: 60000 }, async t => {
+  const { start, stop, call, request, database, env } = await isolatedServer(t);
+  await start();
+  const player = await call('/auth/signup', { displayName: 'DurableExit', password: 'Fixture9!' + randomBytes(8).toString('hex') });
+  const registration = { deviceId: 'fixture', expoPushToken: 'ExpoPushToken[fixture-save]' };
+  await call('/push/register', registration, player.token);
+  const stored = async () => (await database.query(`SELECT
+    jsonb_array_length(data #> '{pushNotifications,tokens}') AS registrations,
+    (SELECT count(*)::int FROM golf9_sessions) AS sessions FROM golf9_users`)).rows[0];
+  await until(async () => (await stored())?.registrations === 1, 'registration');
+  await stop();
+  env.DATABASE_SAVE_DEBOUNCE_MS = '30000';
+  // The disposable database refuses a snapshot that would remove the alert.
+  await database.exec(`ALTER TABLE golf9_users ADD CONSTRAINT fixture_keep_alert
+    CHECK (jsonb_array_length(data #> '{pushNotifications,tokens}') > 0)`);
+  await start();
+  const failed = await request('/push/unregister', { deviceId: 'fixture' }, player.token);
+  assert.equal(failed.status, 503);
+  assert.doesNotMatch(await failed.text(), /fixture|ExpoPushToken|constraint/i);
+  assert.deepEqual(await stored(), { registrations: 1, sessions: 1 });
+  await database.exec('ALTER TABLE golf9_users DROP CONSTRAINT fixture_keep_alert');
+  // The in-memory removal already ran. A retry must still commit it.
+  await call('/push/unregister', { deviceId: 'fixture' }, player.token);
+  assert.deepEqual(await stored(), { registrations: 0, sessions: 1 });
+  await call('/auth/logout', {}, player.token);
+  await stop();
+  assert.deepEqual(await stored(), { registrations: 0, sessions: 0 });
+});
+
+test('restore checks detect reissued alerts, old sessions and superseded case data', { timeout: 60000 }, async t => {
+  const { start, stop, database, call } = await isolatedServer(t);
+  await start();
+  const player = await call('/auth/signup', { displayName: 'RestoreTest', password: 'Test9!' + randomBytes(10).toString('hex') });
+  const token = 'ExpoPushToken[fixture-private]';
+  await call('/push/register', { expoPushToken: token, deviceId: 'fixture-phone', platform: 'ios' }, player.token);
+  await until(async () => (await database.query(
+    "SELECT 1 FROM golf9_users WHERE data #>> '{pushNotifications,tokens,0,token}' = $1", [token])).rows.length, 'push committed');
+  await stop();
+  await database.query(`INSERT INTO golf9_support_tickets (ticket_id, data) VALUES ('case1',
+    '{"ticketId":"case1","message":"edited","publicAccessRevokedAt":123}'::jsonb)`);
+  await database.query(`INSERT INTO golf9_early_access_signups (email_hash, data) VALUES ('synthetic',
+    '{"signupId":"preference","consentStatus":"confirmed","testerStage":"declined","platforms":["ios"],
+    "needsReconfirmation":true,"contactEncrypted":"fixture-current","consentRefreshedAt":123}'::jsonb)`);
+  await database.query(`UPDATE golf9_users SET data = data ||
+    '{"knownDevices":[{"deviceHash":"fixture-device","lastSeenAt":42}]}'::jsonb`);
+  const linked = { providerUserId: 'fixture-apple', contactEncrypted: 'fixture-protected', appleGrantsEncrypted: 'fixture-grant' };
+  await database.query("UPDATE golf9_users SET data = jsonb_set(data, '{authProviders}', $1::jsonb)",
+    [JSON.stringify({ apple: linked })]);
+  const prior = await PGlite.create({ loadDataDir: await database.dumpDataDir() });
+  t.after(() => prior.close());
+  const { data } = (await database.query('SELECT data FROM golf9_users')).rows[0];
+  const entry = data.pushNotifications.tokens[0];
+  const compare = () => reviewRestore(prior, database);
+  assert.equal((await compare()).status, 'MANUAL_REVIEW');
+  // Alter only the offline candidate, rolling back every variant, even on failure.
+  async function check(name, column, query, params = []) {
+    await t.test(name, async () => {
+      await prior.query('BEGIN');
+      try {
+        const result = await prior.query(query, params);
+        assert.equal(result.affectedRows, 1);
+        const report = await compare();
+        assert.equal(report.status, 'HOLD');
+        if (column) assert.equal(report.counts?.[column], 1);
+        else assert.equal(report.reason, 'Incomplete inventory');
+        assert.doesNotMatch(JSON.stringify(report), /fixture-|ExpoPushToken|withdrawn|old-owner/);
+      } finally {
+        await prior.query('ROLLBACK');
+      }
+    });
+  }
+  const update = 'UPDATE golf9_users SET data = $1::jsonb';
+  const change = (name, patch, column = 'staleHistory') =>
+    check(name, column, update, [JSON.stringify({ ...data, ...patch })]);
+  await change('provider link missing', { authProviders: {} });
+  await change('revoked provider link', { authProviders: { apple: linked, google: { providerUserId: 'fixture-google' } } });
+  await change('invalid provider list', { authProviders: [] }, null);
+  for (const field of ['providerUserId', 'contactEncrypted', 'appleGrantsEncrypted', 'email', 'displayName', 'emailVerified']) {
+    await change('same provider, different ' + field, {
+      authProviders: { apple: { ...linked, [field]: field === 'emailVerified' ? true : 'fixture-previous' } },
+    });
+  }
+  for (const [field, value] of Object.entries({ registrationOwner: 'old-owner', deviceId: 'fixture-previous',
+    platform: 'android', updatedAt: entry.updatedAt - 1 })) {
+    await change('same token, changed ' + field, { pushNotifications: { tokens: [{ ...entry, [field]: value }] } });
+  }
+  await change('legacy token not nested', { pushNotifications: undefined, pushTokens: ['ExpoPushToken[fixture-old]'] });
+  await change('legacy object', { pushNotifications: undefined, pushTokens: [{ expoPushToken: 'ExpoPushToken[fixture-old]' }] });
+  await change('unreadable token entry', { pushNotifications: { tokens: [{}] } }, null);
+  await change('malformed legacy list', { pushTokens: token }, null);
+  await change('malformed token field', { pushNotifications: { tokens: [{ token: 1 }] } }, null);
+  await change('same device, different retention clock', { knownDevices: [{ deviceHash: 'fixture-device', lastSeenAt: 12 }] });
+  await change('duplicate token', { pushNotifications: { tokens: [entry, { ...entry, deviceId: 'other' }] } }, null);
+  await check('session with different owner', 'staleSessions',
+    `UPDATE golf9_sessions SET data = data || '{"registrationOwner":"old-owner"}'::jsonb`);
+  await check('session with different expiry', 'staleSessions',
+    `UPDATE golf9_sessions SET data = data || '{"expiresAt":1}'::jsonb`);
+  await check('same case ID, superseded content', 'staleCases',
+    `UPDATE golf9_support_tickets SET data = data || '{"message":"withdrawn"}'::jsonb`);
+  await check('same case ID, link still active', 'staleCases',
+    "UPDATE golf9_support_tickets SET data = data - 'publicAccessRevokedAt'");
+  for (const [field, value] of Object.entries({ testerStage: 'ready', platforms: ['ios','android'],
+    contactEncrypted: 'fixture-prior', needsReconfirmation: false, consentRefreshedAt: 456 })) {
+    await check('same confirmed status, changed ' + field, 'staleSignups',
+      'UPDATE golf9_early_access_signups SET data = data || $1::jsonb', [JSON.stringify({ [field]: value })]);
+  }
+  assert.equal((await compare()).status, 'MANUAL_REVIEW');
+});
+
 test('web deletion across two sessions and a shared phone leaves other players intact', { timeout: 90000 }, async t => {
   const { start, stop, request, call, database, env } = await isolatedServer(t, { mockSocial: true });
   const identity = { displayName: 'MockOne', password: 'Fixture9!' + randomBytes(8).toString('hex') };
@@ -127,6 +287,8 @@ test('web deletion across two sessions and a shared phone leaves other players i
   await call('/push/register', shared, b.token);
   await until(async () => (await tokens(b.user.userId))?.length === 1, 'shared phone moved');
   assert.deepEqual(await tokens(id), [second.expoPushToken]);
+  // A late refresh cannot reassign the token to the previous player.
+  assert.equal((await request('/push/register', shared, a.token)).status, 409);
   await call('/push/unregister', shared, a.token);
   const social = async player => (await call('/social/me', undefined, player.token)).social;
   await call('/friends/requests', { userId: b.user.userId }, a.token);
@@ -216,6 +378,11 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
   assert.ok((await call('/auth/account', remove, a.token, 'DELETE')).ok);
   await until(async () => !(await rows('early_access_signups')).some(row => row.signupId === 'pending'), 'expired signup purge');
   await stop();
+  // Verify durability before a new server can run its own maintenance pass.
+  const committed = await rows('early_access_signups');
+  assert.equal(committed.length, 3);
+  assert.ok(!committed.some(row => row.signupId === 'pending'));
+  assert.ok(committed.some(row => row.signupId === 'unsub' && row.erasedAt && !row.contactEncrypted));
   await start();
   assert.equal((await request('/auth/me', undefined, a.token)).status, 401);
   assert.equal((await call('/auth/me', undefined, b.token)).user.userId, b.id);
