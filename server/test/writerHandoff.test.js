@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { persistenceErrorCode } from '../postgresStore.js';
 import vm from 'node:vm';
 
 // Run the real bootstrap function and ingress middleware with deterministic
@@ -30,7 +31,7 @@ function fixture({ loadStore = async () => {}, saveRequired = false } = {}) {
     storeSnapshot: () => ({}),
     loadStore: async () => { loads++; await loadStore(); },
     prepareLoadedPersistenceState: () => saveRequired,
-    saveStore: () => { saves++; }, safeHealthErrorCode: code => code,
+    saveStore: () => { saves++; }, persistenceErrorCode,
     console: { log() {}, error() {} },
     process: { exit: code => exits.push(code) },
     setTimeout(fn, ms) { const timer = { fn, ms, cleared: false, unref() {} }; timers.push(timer); return timer; },

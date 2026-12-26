@@ -3,6 +3,21 @@ import { checkServerIdentity as checkTlsServerIdentity } from 'node:tls';
 import { Pool } from 'pg';
 import { isPublicHostedEnvironment } from './securityTokens.js';
 
+// A driver error can contain row data, connection strings and nested causes.
+// Retain only known operational categories or five-character SQL states.
+const persistenceCodes = new Set([
+  'STALE_STATE_WRITE', 'WRITER_SESSION_LOST', 'WRITER_HANDOFF_TIMEOUT', 'HEALTH_CHECK_TIMEOUT',
+  'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EHOSTUNREACH', 'EPIPE',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'EACCES', 'EADDRINUSE', 'ENOENT', 'ENOSPC', 'EROFS',
+]);
+
+export function persistenceErrorCode(code, fallback = 'DATABASE_ERROR') {
+  return typeof code === 'string' && (persistenceCodes.has(code) || /^[0-9A-Z]{5}$/.test(code))
+    ? code : fallback;
+}
+
 const COLLECTION_TABLES = [
   ['users', 'user_id'],
   ['sessions', 'token'],
@@ -295,7 +310,7 @@ export class PostgresStore {
       };
     } catch (error) {
       this.lastHealthFailureAt = Date.now();
-      this.lastHealthErrorCode = String(error?.code || 'DATABASE_QUERY_FAILED').slice(0, 80);
+      this.lastHealthErrorCode = persistenceErrorCode(error?.code, 'DATABASE_QUERY_FAILED');
       return {
         ok: false,
         latencyMs: this.lastHealthFailureAt - startedAt,
@@ -326,13 +341,13 @@ export class PostgresStore {
 
   recordSaveFailure(error) {
     this.lastFailedSaveAt = Date.now();
-    this.lastSaveErrorCode = String(error?.code || 'DATABASE_SAVE_FAILED').slice(0, 80);
+    this.lastSaveErrorCode = persistenceErrorCode(error?.code, 'DATABASE_SAVE_FAILED');
     if (['STALE_STATE_WRITE', 'WRITER_SESSION_LOST'].includes(error?.code) && this.onFatalSaveError && !this.fatalSaveErrorNotified) {
       this.fatalSaveErrorNotified = true;
       try {
         this.onFatalSaveError(error);
-      } catch (callbackError) {
-        console.error('Postgres fatal-save handler failed:', callbackError);
+      } catch {
+        console.error('Postgres fatal-save handler failed:', this.lastSaveErrorCode);
       }
     }
   }
@@ -781,7 +796,7 @@ export class PostgresStore {
       this.recordSaveSuccess();
     }).catch(error => {
       this.recordSaveFailure(error);
-      console.error('Postgres save failed:', error);
+      console.error('Postgres save failed:', this.lastSaveErrorCode);
     });
   }
 

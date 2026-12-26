@@ -973,9 +973,45 @@ test('logout drops only its own push registrations even if the prior removal nev
     assert.equal((await register(other, 'tablet')).pushTokenCount, 1);
     assert.equal((await fetch(baseUrl + '/auth/me', { headers: authHeaders(first.token) })).status, 401);
     assert.equal((await register(renewed, 'tablet')).pushTokenCount, 1);
+    const delayed = await post(other, '/push/unregister', {
+      deviceId: 'tablet', expoPushToken: 'ExponentPushToken[local-tablet]',
+    });
+    assert.equal(delayed.pushTokenCount, 1, 'stale unregister cannot clear a renewed session');
+    await assert.rejects(register(other, 'tablet'), /registration has changed/);
     await post(other, '/auth/logout');
     const remaining = await post(renewed, '/push/unregister', { deviceId: 'phone' });
     assert.equal(remaining.pushTokenCount, 1, 'stale logout cannot clear a renewed session');
+    const disabled = await signInAgain();
+    assert.equal((await post(disabled, '/push/unregister', { deviceId: 'tablet' })).pushTokenCount, 0,
+      'a new login with alerts disabled can opt out without a cached token');
+  }, { PUSH_TEST_MODE: '1' });
+});
+
+test('session revocation clears alerts for that account only, including password reset', async () => {
+  await withServer(async baseUrl => {
+    const owner = await adminLogin(baseUrl);
+    const stats = async () => (await json(await fetch(baseUrl + '/admin/api/notifications', {
+      headers: adminHeaders(owner),
+    }))).stats.registeredTokens;
+    const register = async (player, deviceId) => json(await fetch(baseUrl + '/push/register', {
+      method: 'POST', headers: authHeaders(player.token),
+      body: JSON.stringify({ deviceId, expoPushToken: 'ExpoPushToken[local-' + deviceId + ']' }),
+    }));
+    await register(await signup(baseUrl, 'Unaffected'), 'other');
+    for (const route of ['sessions/revoke', 'password-reset', 'bulk']) {
+      const player = await signup(baseUrl, 'Alerts');
+      const id = player.user.userId;
+      await register(player, 'left');
+      await register(player, 'right');
+      assert.equal(await stats(), 3);
+      const path = route === 'bulk' ? 'bulk' : id + '/' + route;
+      await json(await fetch(baseUrl + '/admin/api/users/' + path, {
+        method: 'POST', headers: adminHeaders(owner),
+        body: JSON.stringify({ action: 'revokeSessions', userIds: [id], reason: 'Synthetic alert lifecycle' }),
+      }));
+      assert.equal((await fetch(baseUrl + '/auth/me', { headers: authHeaders(player.token) })).status, 401);
+      assert.equal(await stats(), 1);
+    }
   }, { PUSH_TEST_MODE: '1' });
 });
 

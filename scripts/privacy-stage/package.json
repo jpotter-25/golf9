@@ -6,6 +6,6 @@
   "name": "ninebelow-privacy-stage",
   "private": true,
   "scripts": {
-    "test": "node --test --test-concurrency=1 rehearsal.test.mjs bridge.test.mjs"
+    "test": "node --test --test-concurrency=1 rehearsal.test.mjs bridge.test.mjs retention-roundtrip.test.mjs"
   }
 }
