@@ -218,25 +218,31 @@ async function inventory(db) {
     // Activation is counted separately; normalize absent legacy defaults.
     signups: await index(db, 'early_access_signups', `data->>'signupId' AS id,
       encode(sha256(convert_to(jsonb_build_array(
-        email_hash, COALESCE(data->>'contactEncrypted',''), COALESCE(data->>'pendingContactEncrypted',''),
-        COALESCE(data->>'testerStage','waitlisted'), COALESCE(data->'platforms','[]'::jsonb),
-        COALESCE(data->'pendingPlatforms','[]'::jsonb), COALESCE(data->>'needsReconfirmation','false'),
-        data->>'consentRefreshedAt', data->>'unsubscribedAt', data->>'reconfirmationRequestedAt',
-        COALESCE(data->>'consentVersion',''), COALESCE(data->>'policyVersion',''),
+        -- Text extraction would make a boolean and its string representation
+        -- indistinguishable. Preserve JSON types in the server-side digest.
+        email_hash, data->'signupId', data->'activatedAt', data->'activatedUserId', data->'consentStatus',
+        COALESCE(NULLIF(data->'contactEncrypted','null'::jsonb),'""'::jsonb),
+        COALESCE(NULLIF(data->'pendingContactEncrypted','null'::jsonb),'""'::jsonb),
+        COALESCE(NULLIF(data->'testerStage','null'::jsonb),'"waitlisted"'::jsonb), COALESCE(data->'platforms','[]'::jsonb),
+        COALESCE(data->'pendingPlatforms','[]'::jsonb),
+        COALESCE(data->'needsReconfirmation','false'::jsonb),
+        data->'consentRefreshedAt', data->'unsubscribedAt', data->'reconfirmationRequestedAt',
+        COALESCE(NULLIF(data->'consentVersion','null'::jsonb),'""'::jsonb),
+        COALESCE(NULLIF(data->'policyVersion','null'::jsonb),'""'::jsonb),
         COALESCE(data->'consentHistory','[]'::jsonb),
-        COALESCE(data->>'manageTokenHash',''), data->>'manageTokenExpiresAt',
-        COALESCE(data->>'pendingManageTokenHash',''), data->>'pendingManageTokenExpiresAt',
-        COALESCE(data->>'confirmationTokenHash',''), data->>'confirmationExpiresAt',
-        COALESCE(data->>'confirmationPurpose','signup'), data->>'lastConfirmationSentAt',
-        COALESCE(data->'confirmationSendHistory','[]'::jsonb), data->>'confirmedAt',
-        data->>'selectedAt', data->>'invitedAt', data->>'erasedAt',
+        COALESCE(NULLIF(data->'manageTokenHash','null'::jsonb),'""'::jsonb), data->'manageTokenExpiresAt',
+        COALESCE(NULLIF(data->'pendingManageTokenHash','null'::jsonb),'""'::jsonb), data->'pendingManageTokenExpiresAt',
+        COALESCE(NULLIF(data->'confirmationTokenHash','null'::jsonb),'""'::jsonb), data->'confirmationExpiresAt',
+        COALESCE(NULLIF(data->'confirmationPurpose','null'::jsonb),'"signup"'::jsonb), data->'lastConfirmationSentAt',
+        COALESCE(data->'confirmationSendHistory','[]'::jsonb), data->'confirmedAt',
+        data->'selectedAt', data->'invitedAt', data->'erasedAt',
         COALESCE(data->'tags','[]'::jsonb), COALESCE(data->'notes','[]'::jsonb),
-        data->'onboarding', COALESCE(data->>'source',''),
+        data->'onboarding', COALESCE(NULLIF(data->'source','null'::jsonb),'""'::jsonb),
         COALESCE(jsonb_strip_nulls(jsonb_build_object(
-          'source', NULLIF(data #>> '{attribution,utmSource}', ''),
-          'medium', NULLIF(data #>> '{attribution,utmMedium}', ''),
-          'campaign', NULLIF(data #>> '{attribution,utmCampaign}', ''),
-          'referrer', NULLIF(data #>> '{attribution,referrerHost}', '')
+          'source', NULLIF(data #> '{attribution,utmSource}', '""'::jsonb),
+          'medium', NULLIF(data #> '{attribution,utmMedium}', '""'::jsonb),
+          'campaign', NULLIF(data #> '{attribution,utmCampaign}', '""'::jsonb),
+          'referrer', NULLIF(data #> '{attribution,referrerHost}', '""'::jsonb)
         )), '{}'::jsonb),
         -- Keep legacy default normalization above, but include retention and
         -- write-order timestamps, embedded email hashes and future fields
@@ -255,6 +261,15 @@ async function inventory(db) {
       )::text, 'UTF8')), 'hex') AS version,
       data->>'activatedUserId' AS player, data->>'activatedAt' AS activated,
       data->>'consentStatus' AS consent,
+      -- Matching copies are not proof of valid consent. Mirror the server's
+      -- type checks; missing flags are legitimate on older records.
+      (data->>'consentStatus' = 'confirmed' AND (
+        (data ? 'needsReconfirmation' AND jsonb_typeof(data->'needsReconfirmation') <> 'boolean')
+        OR CASE WHEN jsonb_typeof(data->'consentRefreshedAt') = 'number' THEN
+          (data->>'consentRefreshedAt')::numeric NOT BETWEEN 1 AND 9007199254740991
+          OR trunc((data->>'consentRefreshedAt')::numeric) <> (data->>'consentRefreshedAt')::numeric
+        ELSE true END
+      )) AS invalid_consent,
       COALESCE(data->>'erasedAt', '') <> '' AS erased,
       ${suppressionCheck} AS incomplete`),
   };
@@ -292,10 +307,15 @@ export async function reviewRestore(candidate, trustedLaterCopy, { journal, trus
     const counts = { missingPlayers: 0, staleSessions: 0, legacyCases: 0, staleCases: 0,
       staleSignups: 0, activationLinks: 0, staleHistory: 0 };
     const incomplete = new Set();
+    const invalidConsent = new Set();
     for (const copy of [old, latest]) {
-      for (const [id, row] of copy.signups) if (row.incomplete) incomplete.add(id);
+      for (const [id, row] of copy.signups) {
+        if (row.incomplete) incomplete.add(id);
+        if (row.invalid_consent) invalidConsent.add(id);
+      }
     }
     if (incomplete.size) counts.incompleteErasures = incomplete.size;
+    if (invalidConsent.size) counts.invalidConsent = invalidConsent.size;
     if (journal) {
       if (!env) return { status: 'HOLD', reason: 'Restore key context required' };
       const entries = journal.read(env);

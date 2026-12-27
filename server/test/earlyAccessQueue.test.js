@@ -102,6 +102,14 @@ test('a skipped delivery remains terminal when the first skip write fails mid-wa
   assert.equal(store.deliveries[1].status, 'queued');
 });
 
+for (const value of [0, null, 'false']) {
+  test('a malformed renewal flag blocks transport at the final database read: ' + JSON.stringify(value), async () => {
+    await exercise((step, live, db) => {
+      if (step === 'read') db.signup.needsReconfirmation = value;
+    }, 'skipped');
+  });
+}
+
 test('reject an expired SQL lease before contacting the transport', async () => {
   await exercise((step, live, db) => {
     if (step === 'claim') db.delivery.leaseExpiresAt = at - 1;

@@ -246,6 +246,7 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
   await database.query(`INSERT INTO golf9_early_access_signups (email_hash, data) VALUES ('synthetic',
     '{"signupId":"preference","consentStatus":"confirmed","testerStage":"declined","platforms":["ios"],
     "needsReconfirmation":true,"contactEncrypted":"fixture-current","consentRefreshedAt":123,
+    "confirmationExpiresAt":456,"attribution":{"utmSource":"123"},
     "createdAt":100,"updatedAt":123}'::jsonb)`);
   await database.query(`UPDATE golf9_users SET data = data ||
     '{"knownDevices":[{"deviceHash":"fixture-device","lastSeenAt":42}]}'::jsonb`);
@@ -317,12 +318,19 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
     contactEncrypted: 'fixture-prior', needsReconfirmation: false, consentRefreshedAt: 456,
     manageTokenHash: 'fixture-old', manageTokenExpiresAt: 456, pendingManageTokenHash: 'fixture-old',
     pendingManageTokenExpiresAt: 456, confirmationTokenHash: 'fixture-old', confirmationPurpose: 'update',
-    confirmationExpiresAt: 456, confirmedAt: 456, tags: ['fixture-old'], notes: [{ text: 'fixture-old' }],
+    confirmationExpiresAt: 457, confirmedAt: 456, tags: ['fixture-old'], notes: [{ text: 'fixture-old' }],
     onboarding: { deviceModel: 'fixture-old' }, source: 'fixture-old', selectedAt: 456, invitedAt: 456,
     erasedAt: 456, lastConfirmationSentAt: 456, confirmationSendHistory: [456],
     createdAt: 1, updatedAt: 1, emailHash: 'fixture-other', legacyContact: 'fixture-old',
-    attribution: { legacySource: 'fixture-old' } })) {
+    attribution: { utmSource: '123', legacySource: 'fixture-old' } })) {
     await check('same confirmed status, changed ' + field, 'staleSignups',
+      'UPDATE golf9_early_access_signups SET data = data || $1::jsonb', [JSON.stringify({ [field]: value })]);
+  }
+  for (const [field, value] of Object.entries({
+    needsReconfirmation: 'true', consentRefreshedAt: '123', confirmationExpiresAt: '456',
+    attribution: { utmSource: 123 },
+  })) {
+    await check('changed JSON type only: ' + field, 'staleSignups',
       'UPDATE golf9_early_access_signups SET data = data || $1::jsonb', [JSON.stringify({ [field]: value })]);
   }
   await check('changed activation time without changing consent', 'activationLinks',
@@ -539,6 +547,28 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
       }
       assert.equal((await verify(restored, journal)).status, 'MANUAL_REVIEW');
     });
+    for (const [field, value] of [['needsReconfirmation', 'false'], ['needsReconfirmation', null],
+      ['consentRefreshedAt', '123'], ['consentRefreshedAt', null], ['consentRefreshedAt', -1],
+      ['consentRefreshedAt', 0.5], ['consentRefreshedAt', 123.5], ['consentRefreshedAt', 2 ** 53]]) {
+      await t.test('matching malformed consent: ' + field + ' ' + JSON.stringify(value), async () => {
+        for (const db of [fresh, database]) await db.query('BEGIN');
+        try {
+          for (const db of [fresh, database]) {
+            const changed = await db.query(
+              "UPDATE golf9_early_access_signups SET data = data || $1::jsonb WHERE data->>'signupId'='keep'",
+              [JSON.stringify({ [field]: value })]);
+            assert.equal(changed.affectedRows, 1);
+          }
+          const report = await verify(restored, journal);
+          assert.equal(report.status, 'HOLD');
+          assert.equal(report.counts?.invalidConsent, 1);
+          assert.equal(report.counts.staleSignups, 0);
+          assert.doesNotMatch(JSON.stringify(report), /fixture-|keep|consentRefreshedAt|needsReconfirmation/);
+        } finally {
+          for (const db of [fresh, database]) await db.query('ROLLBACK');
+        }
+      });
+    }
     // Two copies may share the same incomplete redaction. An erasure marker
     // alone is not evidence that the contact or activation data is gone.
     for (const [field, value] of Object.entries({

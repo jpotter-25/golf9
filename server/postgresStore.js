@@ -687,7 +687,9 @@ export class PostgresStore {
         `, [String(id), json(data)]);
       }
       if (signup?.emailHash && signup.signupId && signup.consentStatus === 'confirmed'
-          && !signup.erasedAt && !signup.unsubscribedAt && !signup.needsReconfirmation && Number.isSafeInteger(signup.consentRefreshedAt)) {
+          && !signup.erasedAt && !signup.unsubscribedAt
+          && (signup.needsReconfirmation === undefined || signup.needsReconfirmation === false)
+          && Number.isSafeInteger(signup.consentRefreshedAt) && signup.consentRefreshedAt > 0) {
         const queueOwnedFields = {
           testerStage: signup.testerStage,
           selectedAt: signup.selectedAt,
@@ -703,8 +705,8 @@ export class PostgresStore {
              AND COALESCE(data->>'erasedAt', '') = ''
              AND COALESCE(data->>'unsubscribedAt', '') = ''
              AND data->>'signupId' = $3
-             AND data->>'consentRefreshedAt' = $4
-             AND COALESCE(data->>'needsReconfirmation', 'false') = 'false'
+             AND data->'consentRefreshedAt' = to_jsonb($4::bigint)
+             AND COALESCE(data->'needsReconfirmation', 'false'::jsonb) = 'false'::jsonb
              AND (data->>'testerStage' = $2::jsonb->>'testerStage'
                OR (data->>'testerStage' = 'selected' AND $2::jsonb->>'testerStage' = 'onboarding')
                OR (data->>'testerStage' = 'ready' AND $2::jsonb->>'testerStage' = 'invited'))

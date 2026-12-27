@@ -140,6 +140,10 @@ export function decryptEarlyAccessContact(payload, env = process.env) {
 
 function normalizeSignup(signup) {
   const createdAt = Number(signup.createdAt) || Date.now();
+  // Keep legacy missing flags, but never coerce text, booleans or an invalid
+  // renewal flag into an affirmative consent timestamp on a subsequent load.
+  const validFlag = signup.needsReconfirmation === undefined || typeof signup.needsReconfirmation === 'boolean';
+  const validConsent = validFlag && Number.isSafeInteger(signup.consentRefreshedAt) && signup.consentRefreshedAt > 0;
   const consentStatus = EARLY_ACCESS_CONSENT_STATUSES.includes(signup.consentStatus) ? signup.consentStatus : 'pending';
   const testerStage = EARLY_ACCESS_TESTER_STAGES.includes(signup.testerStage) ? signup.testerStage : 'waitlisted';
   return {
@@ -166,7 +170,7 @@ function normalizeSignup(signup) {
       : [],
     consentVersion: safeEarlyAccessText(signup.consentVersion, 80),
     policyVersion: safeEarlyAccessText(signup.policyVersion, 80),
-    consentRefreshedAt: Number(signup.consentRefreshedAt) || null,
+    consentRefreshedAt: validConsent ? signup.consentRefreshedAt : null,
     reconfirmationRequestedAt: Number(signup.reconfirmationRequestedAt) || null,
     confirmedAt: Number(signup.confirmedAt) || null,
     unsubscribedAt: Number(signup.unsubscribedAt) || null,
@@ -362,6 +366,7 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
   // After cleanup a fresh request can still be made against the suppression.
   const deadline = signup ? consentCleanupDeadline(signup) : Infinity;
   if (deadline <= at) return { ok: true, queued: false };
+  if (signup?.needsReconfirmation && signup.testerStage === 'declined') return { ok: true, queued: false };
 
   const confirmationToken = crypto.randomBytes(32).toString('base64url');
   if (!signup) {
@@ -492,6 +497,8 @@ function consentCleanupDeadline(signup) {
 function confirmationActive(signup, at) {
   if (!signup?.confirmationTokenHash || !signup.confirmationExpiresAt || signup.confirmationExpiresAt <= at
       || signup.erasedAt || signup.consentStatus === 'unsubscribed') return false;
+  if (signup.confirmationPurpose === 'reconfirm' && (signup.consentStatus !== 'pending'
+      || !signup.needsReconfirmation || signup.unsubscribedAt || signup.testerStage === 'declined')) return false;
   return consentCleanupDeadline(signup) > at;
 }
 
@@ -743,6 +750,10 @@ export function updateEarlyAccessSignup(store, signupId, patch = {}, admin = nul
       return { error: 'Only confirmed signups can enter a testing wave.' };
     }
     signup.testerStage = patch.testerStage;
+    if (signup.testerStage === 'declined' && signup.confirmationPurpose === 'reconfirm') {
+      // Changing stage again must not reactivate a renewal already canceled.
+      discardPendingUpdate(signup);
+    }
     if (patch.testerStage === 'selected') signup.selectedAt ||= at;
   }
   if (patch.tags !== undefined) {
@@ -829,7 +840,9 @@ export function updateEarlyAccessCampaign(store, campaignId, body = {}, options 
 }
 
 function currentConsent(signup, at) {
-  return signup?.consentStatus === 'confirmed' && !signup.needsReconfirmation && !signup.erasedAt && !signup.unsubscribedAt
+  return signup?.consentStatus === 'confirmed'
+    && (signup.needsReconfirmation === undefined || signup.needsReconfirmation === false)
+    && !signup.erasedAt && !signup.unsubscribedAt
     && signup.testerStage !== 'declined' && Number.isSafeInteger(signup.consentRefreshedAt)
     && signup.consentRefreshedAt > 0 && signup.consentRefreshedAt <= at
     && signup.consentRefreshedAt + CONSENT_TTL_MS > at;
@@ -1239,24 +1252,28 @@ export function applyEarlyAccessRetention(store, options = {}) {
   const removedSignupIds = [];
   const erasedSignupIds = [];
   for (const signup of store.signups) {
-    if (signup.consentStatus === 'confirmed' && signup.consentRefreshedAt && signup.consentRefreshedAt + CONSENT_TTL_MS <= at) {
+    if (signup.consentStatus === 'confirmed' && !signup.erasedAt && !signup.unsubscribedAt && !signup.needsReconfirmation
+        && signup.consentRefreshedAt && signup.consentRefreshedAt + CONSENT_TTL_MS <= at) {
       // A renewal must not apply an unverified change of contact or platform.
       discardPendingUpdate(signup);
-      const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
-      const confirmationToken = crypto.randomBytes(32).toString('base64url');
       signup.consentStatus = 'pending';
       signup.needsReconfirmation = true;
       consentChanged = true;
       signup.reconfirmationRequestedAt = at;
       signup.confirmationPurpose = 'reconfirm';
+      signup.updatedAt = at;
+      addConsentEvent(signup, 'reconfirmation_required', at);
+      // The privacy deadline still applies even if we cannot contact the tester.
+      if (signup.testerStage === 'declined') continue;
+      const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
+      if (!contact?.email) continue;
+      const confirmationToken = crypto.randomBytes(32).toString('base64url');
       signup.confirmationTokenHash = tokenHash(confirmationToken, options.env, 'confirmation');
       signup.confirmationExpiresAt = at + CONFIRMATION_TTL_MS;
       signup.lastConfirmationSentAt = at;
       signup.confirmationSendHistory.push(at);
       signup.confirmationSendHistory = signup.confirmationSendHistory.slice(-10);
-      signup.updatedAt = at;
-      addConsentEvent(signup, 'reconfirmation_required', at);
-      if (contact?.email) reconfirmations.push({
+      reconfirmations.push({
         signup,
         confirmationToken,
         email: contact.email,
