@@ -14,7 +14,8 @@ export function createRetentionJob({ store, eraseLinked, persist, notify, sweep,
 
   function validRenewal({ signupId, hash }) {
     const signup = store.signups.find(item => item.signupId === signupId);
-    return signup?.consentStatus === 'pending' && signup.needsReconfirmation && !signup.erasedAt
+    return signup?.consentStatus === 'pending' && signup.needsReconfirmation === true && !signup.erasedAt
+      && !signup.unsubscribedAt && signup.testerStage !== 'declined' && signup.confirmationPurpose === 'reconfirm'
       && signup.confirmationTokenHash === hash && signup.confirmationExpiresAt > clock();
   }
 

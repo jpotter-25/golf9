@@ -301,6 +301,9 @@ test('delayed mail completion cannot change a later signup, consent or activatio
     withdrawn: { consentStatus: 'unsubscribed' },
     withdrawalRecorded: { unsubscribedAt: ago(3) },
     renewalPending: { needsReconfirmation: true },
+    invalidFlag: { needsReconfirmation: 'false' },
+    nullFlag: { needsReconfirmation: null },
+    invalidConsentClock: { consentRefreshedAt: String(old.consentRefreshedAt) },
     erased: { erasedAt: ago(3) },
     current: {},
   })) {
