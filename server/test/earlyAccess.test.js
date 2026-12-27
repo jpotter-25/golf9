@@ -21,6 +21,7 @@ import {
   failEarlyAccessDelivery,
   markEarlyAccessActivated,
   normalizeEarlyAccessStore,
+  publicEarlyAccessConfig,
   renderEarlyAccessCampaignEmail,
   retryEarlyAccessCampaignFailures,
   scheduleEarlyAccessCampaign,
@@ -55,6 +56,62 @@ function signupBody(overrides = {}) {
     ...overrides,
   };
 }
+
+const originalPolicy = 'privacy-2026-08-18';
+const revisedPolicy = 'privacy-2026-12-25';
+function originalConsent(store) {
+  const { signup } = confirmedSignup(store);
+  signup.policyVersion = originalPolicy;
+  for (const event of signup.consentHistory) event.policyVersion = originalPolicy;
+  return signup;
+}
+
+test('signup uses the served privacy revision, not the original effective date or a submitted value', () => {
+  const store = openStore();
+  store.config.policyVersion = originalPolicy;
+  assert.equal(publicEarlyAccessConfig(store).policyVersion, revisedPolicy);
+  const result = submitEarlyAccessSignup(store, signupBody({ policyVersion: 'wrong' }), { env, now: 1_000_000 });
+  assert.equal(result.signup.policyVersion, revisedPolicy);
+  assert.equal(result.signup.consentHistory.at(-1).policyVersion, revisedPolicy);
+  assert.equal(result.signup.consentVersion, 'early-access-2026-08-18');
+});
+
+test('a pending preferences request cannot relabel confirmed consent; confirmation applies the offered revision', () => {
+  const store = openStore();
+  const signup = originalConsent(store);
+  const request = submitEarlyAccessSignup(store, signupBody(), { env, now: 2_000_000 });
+  assert.equal(signup.policyVersion, originalPolicy);
+  assert.equal(signup.consentHistory.at(-1).policyVersion, revisedPolicy);
+  const resumed = JSON.parse(JSON.stringify(store));
+  const result = confirmEarlyAccessSignup(resumed, request.confirmationToken, { env, now: 2_000_001 });
+  assert.equal(result.signup.policyVersion, revisedPolicy);
+  assert.deepEqual(result.signup.consentHistory.map(e => e.policyVersion),
+    [originalPolicy, originalPolicy, revisedPolicy, revisedPolicy]);
+});
+
+test('a renewal only applies its policy version after confirmation, never on expiry', () => {
+  const store = openStore();
+  const signup = originalConsent(store);
+  const now = signup.consentRefreshedAt + 730 * 86400000;
+  const [offer] = applyEarlyAccessRetention(store, { env, now }).reconfirmations;
+  assert.equal(signup.policyVersion, originalPolicy);
+  assert.equal(signup.consentHistory.at(-1).policyVersion, revisedPolicy);
+  const expired = JSON.parse(JSON.stringify(store));
+  applyEarlyAccessRetention(expired, { env, now: now + 30 * 86400000 });
+  assert.equal(expired.signups[0].policyVersion, originalPolicy);
+  assert.equal(confirmEarlyAccessSignup(store, offer.confirmationToken, { env, now: now + 1 }).signup.policyVersion, revisedPolicy);
+});
+
+test('a pending link from the prior notice does not claim a later revision after restart', () => {
+  const store = openStore();
+  const request = submitEarlyAccessSignup(store, signupBody(), { env, now: 1_000_000 });
+  request.signup.policyVersion = originalPolicy;
+  request.signup.consentHistory.at(-1).policyVersion = originalPolicy;
+  const resumed = JSON.parse(JSON.stringify(store));
+  const result = confirmEarlyAccessSignup(resumed, request.confirmationToken, { env, now: 1_000_001 });
+  assert.equal(result.signup.policyVersion, originalPolicy);
+  assert.equal(result.signup.consentHistory.at(-1).policyVersion, originalPolicy);
+});
 
 function confirmedSignup(store, at = 1_000_000, body = signupBody()) {
   const submitted = submitEarlyAccessSignup(store, body, { env, now: at, ipHash: 'ip-hash' });
