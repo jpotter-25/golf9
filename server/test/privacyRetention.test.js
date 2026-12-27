@@ -36,6 +36,25 @@ test('extended retention defaults to counts only and fails closed on invalid or 
   assert.deepEqual(s.mail, []);
 });
 
+test('malformed, ambiguous or overdue holds suppress misleading counts and never allow disposal', () => {
+  const s = fixture();
+  s.mail = [{ mailId: 'private-id', createdAt: ago(100) }];
+  const hold = { type: 'mail', id: 'private-id', custodian: 'private-owner', purpose: 'private-review',
+    reviewAt: at + day, expiresAt: at + 2 * day };
+  const before = structuredClone(s);
+  for (const raw of ['{', JSON.stringify([{ ...hold, id: ' private-id' }]),
+    JSON.stringify([hold, { ...hold, reviewAt: at }])]) {
+    const env = { ...enforce, PRIVACY_RETENTION_HOLDS: raw };
+    const blocked = sweepPrivacy(s, at, env);
+    assert.equal(blocked.changed, false);
+    assert.deepEqual(blocked.summary, { mode: 'blocked', holds: null, eligible: null,
+      changes: {}, review: { holdConfiguration: 1 } });
+    assert.deepEqual(retentionReport(s, at, env), blocked.summary);
+    assert.deepEqual(s, before);
+    assert.doesNotMatch(JSON.stringify(blocked), /private-/);
+  }
+});
+
 test('expire on exact boundaries without resetting slots, losing rewards or exposing contact data', () => {
   const s = fixture();
   s.admin.supportTickets = [

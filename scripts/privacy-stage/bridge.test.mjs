@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { startBridge } from './native-bridge.mjs';
 
-test('bridge rejects unexpected traffic and verifies a disposable lifecycle', async t => {
+test('bridge rejects unexpected traffic and verifies a disposable lifecycle', { timeout: 60000 }, async t => {
   const { passed } = await startBridge(t);
   const host = 'http://127.0.0.1:39861';
   assert.equal((await fetch(host + '/__rehearsal/ready')).status, 403);

@@ -361,6 +361,13 @@ function renderHealthReport(health) {
     </div>
   `).join('');
 
+  // The ten-second refresh replaces the cards. Keep only UI state by
+  // check ID, never copies of the previous response or detached elements.
+  const openChecks = new Set(Array.from(grid.querySelectorAll('.health-details[open]'),
+    item => item.closest('article')?.dataset.healthId));
+  const focused = document.activeElement;
+  const focusedCheck = focused?.matches('.health-details > summary') && grid.contains(focused)
+    ? focused.closest('article')?.dataset.healthId : null;
   grid.innerHTML = (health.checks || []).map(check => {
     const metrics = (check.metrics || []).map(metric => `
       <div class="health-metric">
@@ -372,7 +379,7 @@ function renderHealthReport(health) {
     const guidance = (check.guidance || []).map(item => `<li>${escapeHtml(item)}</li>`).join('');
     const latency = Number.isFinite(check.latencyMs) ? ` · ${Number(check.latencyMs).toLocaleString()} ms` : '';
     return `
-      <article class="health-card health-${escapeHtml(check.status)}">
+      <article class="health-card health-${escapeHtml(check.status)}" data-health-id="${escapeHtml(check.id)}">
         <div class="health-card-header">
           <div>
             <p class="health-card-title"><span class="health-dot" aria-hidden="true"></span>${escapeHtml(check.title)}</p>
@@ -390,6 +397,12 @@ function renderHealthReport(health) {
       </article>
     `;
   }).join('');
+
+  for (const card of grid.querySelectorAll('article[data-health-id]')) {
+    const id = card.dataset.healthId;
+    if (openChecks.has(id)) card.querySelector('.health-details').open = true;
+    if (id === focusedCheck) card.querySelector('summary').focus({ preventScroll: true });
+  }
 
   events.innerHTML = (health.recentEvents || []).length
     ? health.recentEvents.map(event => `
@@ -1132,7 +1145,11 @@ function renderEarlyAccessSignups() {
   output.innerHTML = `
     <table class="admin-table early-access-table">
       <thead><tr><th>Contact</th><th>Platforms</th><th>Consent</th><th>Tester stage</th><th>Tags</th><th>Activity</th><th>Notes & consent history</th><th>Actions</th></tr></thead>
-      <tbody>${earlyAccessSignupsCache.map(item => `
+      <tbody>${earlyAccessSignupsCache.map(item => item.erasedAt ? `
+        <tr>
+          <td><strong>Contact erased</strong><br><span class="mono-cell">${escapeHtml(item.signupId)}</span></td>
+          <td colspan="7" class="muted">Unsubscribed · Read-only consent record</td>
+        </tr>` : `
         <tr data-signup-id="${escapeHtml(item.signupId)}">
           <td><strong>${escapeHtml(item.firstName || 'Unnamed')}</strong><br><span class="muted">${escapeHtml(item.email || 'PII erased')}</span><br><span class="mono-cell">${escapeHtml(item.signupId)}</span></td>
           <td>${item.platforms.map(platform => `<span class="chip">${escapeHtml(platform === 'web_future' ? 'browser later' : platform)}</span>`).join(' ')}</td>
@@ -1177,12 +1194,11 @@ async function runEarlyAccessSignupAction(row, action) {
       const note = action === 'save' ? (row.querySelector('.early-access-note')?.value || '') : '';
       await api(`/early-access/signups/${encodeURIComponent(signupId)}`, {
         method: 'PATCH',
-        body: JSON.stringify({
+        body: JSON.stringify(action === 'unsubscribe' ? { reason, unsubscribe: true } : {
           reason,
           testerStage: row.querySelector('.early-access-stage').value,
           tags: row.querySelector('.early-access-tags').value.split(',').map(value => value.trim()).filter(Boolean),
           note,
-          unsubscribe: action === 'unsubscribe',
         }),
       });
     }

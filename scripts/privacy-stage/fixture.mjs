@@ -31,15 +31,16 @@ export async function isolatedServer(t, { mockSocial = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ninebelow-synthetic-'));
   const journal = await mkdtemp(join(tmpdir(), 'ninebelow-journal-test-'));
   await writeFile(join(journal, '.ninebelow-journal-v1'), '', { flag: 'wx' });
-  t.after(async () => {
+  async function cleanFixture() {
     assert.ok(!(await readdir(dir)).includes('auth-store.json'), 'Unexpected JSON persistence');
     if (!(await readdir(dir)).length) await rmdir(dir);
-    for (const file of await readdir(journal)) {
+    const files = await readdir(journal);
+    for (const file of files) {
       assert.match(file, /^(?:\.ninebelow-(?:journal|witness)-v1|withdrawals-\d{4}-\d{2}-\d{2}\.jsonl)$/);
-      await unlink(join(journal, file));
     }
+    for (const file of files) await unlink(join(journal, file));
     await rmdir(journal);
-  });
+  }
   const database = await PGlite.create();
   const port = await unusedPort();
   const pg = new PGLiteSocketServer({ db: database, host, port, maxConnections: 6 });
@@ -66,17 +67,29 @@ export async function isolatedServer(t, { mockSocial = false } = {}) {
   let fallback = false;
   async function stop() {
     if (!child || child.exitCode !== null || child.signalCode) return;
-    const exit = once(child, 'exit');
-    child.kill();
-    await exit;
-    await until(() => pg.getStats().activeConnections === 0, 'close pool');
+    // Socket clients and direct fixture reads share one PGlite transaction.
+    // A direct read can see DELETE before COMMIT. Killing the writer then
+    // rolls it back, so don't treat that observation as a durable save.
+    try {
+      await until(() => !database.isInTransaction() && pg.getStats().queuedQueries === 0, 'fixture commit');
+      if (child.exitCode !== null || child.signalCode) throw new Error('Fixture exited before shutdown');
+    } finally {
+      if (child.exitCode === null && !child.signalCode) {
+        const exit = once(child, 'exit');
+        child.kill();
+        await exit;
+      }
+      await until(() => pg.getStats().activeConnections === 0 && !database.isInTransaction(), 'close pool');
+    }
   }
+  // Never inspect or remove a live writer's files. A failed file check in
+  // an earlier after-hook can otherwise leave the listener and child running.
   t.after(async () => {
     try { await stop(); } finally {
-      await pg.stop();
-      await database.close();
+      try { await pg.stop(); } finally { await database.close(); }
     }
     assert.ok(!fallback, 'Unexpected database fallback');
+    await cleanFixture();
   });
   const request = (route, body, token, method = body ? 'POST' : 'GET') => fetch(url + route, {
     method, redirect: 'error', signal: AbortSignal.timeout(7000),

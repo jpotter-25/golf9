@@ -290,7 +290,7 @@ test('admin health dashboard requires authentication and returns safe live diagn
     const { health } = await json(response);
     assert.ok(['healthy', 'warning', 'critical'].includes(health.status));
     assert.equal(health.refreshAfterMs, 10_000);
-    assert.equal(health.checks.length, 7);
+    assert.equal(health.checks.length, 8);
     assert.deepEqual(health.checks.map(check => check.id), [
       'api-runtime',
       'database',
@@ -298,6 +298,7 @@ test('admin health dashboard requires authentication and returns safe live diagn
       'early-access',
       'game-services',
       'notifications-support',
+      'privacy-retention',
       'security-deployment',
     ]);
     assert.equal(health.checks.find(check => check.id === 'database').summary, 'Local JSON persistence is active outside production.');
@@ -305,8 +306,12 @@ test('admin health dashboard requires authentication and returns safe live diagn
     assert.equal(health.checks.find(check => check.id === 'email').metrics[0].value, 'Test outbox');
     const operations = health.checks.find(check => check.id === 'notifications-support');
     const metrics = Object.fromEntries(operations.metrics.map(item => [item.label, item.value]));
-    assert.ok(['Pending', 'Running', 'Complete'].includes(metrics.Retention));
-    assert.equal(metrics['Legacy deleted cases for review'], '0');
+    assert.equal(metrics.Retention, undefined);
+    const privacy = health.checks.find(check => check.id === 'privacy-retention');
+    const retention = Object.fromEntries(privacy.metrics.map(item => [item.label, item.value]));
+    assert.ok(['Pending', 'Running', 'Complete'].includes(retention.Retention));
+    assert.equal(retention['Legacy deleted cases for review'], '0');
+    assert.match(privacy.details.join(' '), /not people or completed deletions/);
     const serialized = JSON.stringify(health);
     assert.doesNotMatch(serialized, /health-dashboard-secret|smtp-secret-host|EARLY_ACCESS_TOKEN_SECRET|ADMIN_SMTP_PASS/);
   }, {

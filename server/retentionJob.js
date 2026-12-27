@@ -64,5 +64,5 @@ export function createRetentionJob({ store, eraseLinked, persist, notify, sweep,
       running = false;
     }
   }
-  return { run, status: () => ({ running, retry, lastCompletedAt, ...(privacy && { privacy }) }) };
+  return { run, status: () => ({ running, retry, lastCompletedAt, nextAt: nextAt || null, ...(privacy && { privacy }) }) };
 }

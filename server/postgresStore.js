@@ -42,6 +42,29 @@ const COLLECTION_TABLES = [
 ];
 const META_KEYS = ['rankedSeason', 'competitiveConfig', 'economyConfig', 'notificationConfig', 'availabilityConfig', 'afkConfig', 'forfeitConfig', 'releasePolicy', 'earlyAccessConfig'];
 
+// The snapshot writer and direct saves can observe the same millisecond.
+// Break ties in favor of withdrawal, erasure and terminal queue decisions.
+// A newer rejoin still has to go through the normal confirmation flow.
+function earlyAccessWriteGuard(table) {
+  const existing = 'golf9_' + table + '.data';
+  const version = data => `COALESCE((${data}->>'updatedAt')::numeric, 0)`;
+  function priority(data) {
+    if (table === 'early_access_signups') return `CASE
+      WHEN COALESCE(${data}->>'erasedAt', '') <> '' THEN 4
+      WHEN ${data}->>'consentStatus' = 'unsubscribed' THEN 3
+      WHEN COALESCE(${data}->>'unsubscribedAt', '') <> '' OR ${data}->>'needsReconfirmation' = 'true' THEN 2
+      WHEN ${data}->>'testerStage' = 'declined' THEN 1 ELSE 0 END`;
+    if (table === 'early_access_campaigns') return `CASE ${data}->>'status'
+      WHEN 'cancelled' THEN 2 WHEN 'completed' THEN 1 ELSE 0 END`;
+    if (table === 'early_access_deliveries') return `CASE ${data}->>'status'
+      WHEN 'sent' THEN 4 WHEN 'skipped' THEN 3 WHEN 'failed' THEN 2 WHEN 'sending' THEN 1 ELSE 0 END`;
+    throw new Error('Invalid early access collection');
+  }
+  return `WHERE ${version(existing)} <= ${version('EXCLUDED.data')}
+    AND (${version(existing)} < ${version('EXCLUDED.data')}
+      OR (${priority(existing)}) <= (${priority('EXCLUDED.data')}))`;
+}
+
 // SQL heap order is not chain order (and timestamps can tie). Follow unique
 // links. Never rewrite history, invent a missing parent or drop a legacy branch.
 function orderedAudit(rows, anchor) {
@@ -532,8 +555,7 @@ export class PostgresStore {
           const conflictClause = mergeByUpdatedAt
             ? ` ON CONFLICT (${key}) DO UPDATE
                   SET data = EXCLUDED.data, updated_at = NOW()
-                WHERE COALESCE((golf9_${table}.data->>'updatedAt')::numeric, 0)
-                   <= COALESCE((EXCLUDED.data->>'updatedAt')::numeric, 0)`
+                ${earlyAccessWriteGuard(table)}`
             : appendOnly ? ` ON CONFLICT (${key}) DO NOTHING` : '';
           await client.query(
             `INSERT INTO golf9_${table} (${key}, data, updated_at) VALUES ${values}${conflictClause}`,
@@ -661,11 +683,11 @@ export class PostgresStore {
           VALUES ($1, $2::jsonb, NOW())
           ON CONFLICT (${key}) DO UPDATE
             SET data = EXCLUDED.data, updated_at = NOW()
-          WHERE COALESCE((golf9_${table}.data->>'updatedAt')::numeric, 0)
-             <= COALESCE((EXCLUDED.data->>'updatedAt')::numeric, 0)
+          ${earlyAccessWriteGuard(table)}
         `, [String(id), json(data)]);
       }
-      if (signup?.emailHash) {
+      if (signup?.emailHash && signup.signupId && signup.consentStatus === 'confirmed'
+          && !signup.erasedAt && !signup.unsubscribedAt && !signup.needsReconfirmation && Number.isSafeInteger(signup.consentRefreshedAt)) {
         const queueOwnedFields = {
           testerStage: signup.testerStage,
           selectedAt: signup.selectedAt,
@@ -679,7 +701,16 @@ export class PostgresStore {
            WHERE email_hash = $1
              AND data->>'consentStatus' = 'confirmed'
              AND COALESCE(data->>'erasedAt', '') = ''
-        `, [String(signup.emailHash), json(queueOwnedFields)]);
+             AND COALESCE(data->>'unsubscribedAt', '') = ''
+             AND data->>'signupId' = $3
+             AND data->>'consentRefreshedAt' = $4
+             AND COALESCE(data->>'needsReconfirmation', 'false') = 'false'
+             AND (data->>'testerStage' = $2::jsonb->>'testerStage'
+               OR (data->>'testerStage' = 'selected' AND $2::jsonb->>'testerStage' = 'onboarding')
+               OR (data->>'testerStage' = 'ready' AND $2::jsonb->>'testerStage' = 'invited'))
+             AND COALESCE((data->>'updatedAt')::numeric, 0) <= $5
+        `, [String(signup.emailHash), json(queueOwnedFields), signup.signupId,
+          String(signup.consentRefreshedAt), signup.updatedAt]);
       }
       await client.query('COMMIT');
     } catch (error) {
@@ -705,8 +736,7 @@ export class PostgresStore {
       VALUES ($1, $2::jsonb, NOW())
       ON CONFLICT (email_hash) DO UPDATE
         SET data = EXCLUDED.data, updated_at = NOW()
-      WHERE COALESCE((golf9_early_access_signups.data->>'updatedAt')::numeric, 0)
-         <= COALESCE((EXCLUDED.data->>'updatedAt')::numeric, 0)
+      ${earlyAccessWriteGuard('early_access_signups')}
     `, [String(signup.emailHash), json(signup)]);
   }
 
