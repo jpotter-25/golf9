@@ -7,6 +7,30 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
+test('erased signup rows are read-only and unsubscribe never submits unrelated form edits', async () => {
+  const source = await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8');
+  const start = source.indexOf('function renderEarlyAccessSignups()');
+  const end = source.indexOf('async function loadEarlyAccessSummaryOnly()', start);
+  assert.ok(start > 0 && end > start);
+  const output = { querySelectorAll: () => [] };
+  const sent = [];
+  const context = {
+    document: { querySelector: () => output }, escapeHtml: String,
+    earlyAccessSignupsCache: [{ signupId: 'gone', erasedAt: 1, email: 'stale@example.com' }],
+    api: async (url, request) => sent.push([url, request.method, JSON.parse(request.body)]),
+    status: (_, kind) => assert.equal(kind, 'ok'), loadEarlyAccessSignups() {}, loadEarlyAccessSummaryOnly() {},
+  };
+  runInNewContext(source.slice(start, end), context);
+  context.renderEarlyAccessSignups();
+  assert.match(output.innerHTML, /Read-only/);
+  assert.doesNotMatch(output.innerHTML, /stale@|<button|<input|<select/);
+  await context.runEarlyAccessSignupAction({
+    dataset: { signupId: 'active' },
+    querySelector: key => ({ value: key === '.early-access-reason' ? '  opt-out  ' : 'not part of request' }),
+  }, 'unsubscribe');
+  assert.deepEqual(sent, [['/early-access/signups/active', 'PATCH', { reason: 'opt-out', unsubscribe: true }]]);
+});
+
 test('health UI distinguishes expired access, permission errors and transport failures from service alerts', async () => {
   const source = await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8');
   const nodes = {};
@@ -16,6 +40,7 @@ test('health UI distinguishes expired access, permission errors and transport fa
       querySelector(id) {
         return nodes[id] ||= {
           innerHTML: 'stale',
+          querySelectorAll() { return []; },
           replaceChildren() { this.innerHTML = ''; },
           setAttribute(name, value) { this[name] = value; },
           classList: {
@@ -50,6 +75,35 @@ test('health UI distinguishes expired access, permission errors and transport fa
   context.renderHealthReport({ status: 'critical', checkedAt: 1 });
   assert.match(nodes['#healthTabIndicator']['aria-label'], /Critical/);
   assert.match(nodes['#healthOverall'].className, /health-critical/);
+});
+
+test('refresh keeps only the open health details and summary focus by ID, never stale content', async () => {
+  const source = await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8');
+  const activeElement = { matches: () => true, closest: () => ({ dataset: { healthId: 'database' } }) };
+  const focus = [];
+  const cards = ['privacy-retention', 'database'].map(healthId => {
+    const details = { open: false };
+    return {
+      details, dataset: { healthId },
+      querySelector: s => s === '.health-details' ? details : { focus: opts => focus.push([healthId, opts.preventScroll]) },
+    };
+  });
+  const grid = {
+    innerHTML: 'previous report', contains: item => item === activeElement,
+    querySelectorAll: selector => selector === '.health-details[open]' ? [activeElement] : cards,
+  };
+  const other = { classList: { add() {}, remove() {} }, setAttribute() {} };
+  const context = { escapeHtml: String, document: {
+    activeElement, querySelector: key => key === '#healthGrid' ? grid : other,
+  } };
+  runInNewContext(source.slice(source.indexOf('function healthStatusLabel('), source.indexOf('async function loadHealth(')), context);
+  context.renderHealthReport({ status: 'warning', checkedAt: 1,
+    checks: cards.map(c => ({ id: c.dataset.healthId, title: 'Current', checkedAt: 1, status: 'healthy' })) });
+  assert.match(grid.innerHTML, /data-health-id="database"/);
+  assert.doesNotMatch(grid.innerHTML, /previous report/);
+  assert.equal(cards[0].details.open, false);
+  assert.equal(cards[1].details.open, true);
+  assert.deepEqual(focus, [['database', true]]);
 });
 
 test('admin console provides an accessible live health workspace with drill-down context', async () => {

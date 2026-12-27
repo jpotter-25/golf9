@@ -8,12 +8,13 @@ import { copyFile, mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
-import { reviewRestore } from './restore-review.mjs';
+import { journalDifference, openReviewJournal, reviewRestore } from './restore-review.mjs';
 import { PostgresStore } from '../../server/postgresStore.js';
 import { createRetentionJob } from '../../server/retentionJob.js';
 import { sweepPrivacy } from '../../server/privacyRetention.js';
 import { createWithdrawalJournal } from '../../server/withdrawalJournal.js';
 import { eraseSignupFeedback } from '../../server/admin.js';
+import { generateTotp } from '../../server/adminMfa.js';
 
 // A separate point-in-time copy, never the source mounted by the test server.
 // Use only the fixture directory and synthetic keys; no operator input.
@@ -30,7 +31,7 @@ async function snapshotJournal(t, env) {
     await copyFile(join(env.PRIVACY_JOURNAL_DIR, name), target);
     copied.push(target);
   }
-  return createWithdrawalJournal({ ...env, PRIVACY_JOURNAL_DIR: dir });
+  return openReviewJournal({ ...env, PRIVACY_JOURNAL_DIR: dir });
 }
 
 test('only successful sign-ins contribute to device history across a restart', { timeout: 60000 }, async t => {
@@ -167,6 +168,70 @@ test('success for logout and opt-out requires committed removal, not a scheduled
   assert.deepEqual(await stored(), { registrations: 0, sessions: 0 });
 });
 
+test('staff withdrawal reaches SQL and the independent journal even after link expiry', { timeout: 60000 }, async t => {
+  const { start, stop, database, env, url } = await isolatedServer(t);
+  env.PRIVACY_RETENTION_MODE = 'report';
+  delete env.PRIVACY_BACKUP_FLOOR_UTC;
+  env.SEED_ADMIN_ACCOUNT = '1';
+  env.ADMIN_BOOTSTRAP_EMAIL = 'fixture@example.com';
+  await start();
+  await stop();
+  const at = Date.now();
+  const row = { signupId: 'fixture-withdrawal', emailHash: 'fixture-signup', consentStatus: 'confirmed',
+    testerStage: 'ready', createdAt: at - 2000, updatedAt: at - 2000, consentRefreshedAt: at - 2000,
+    manageTokenExpiresAt: at - 1, confirmationTokenHash: 'fixture-pending', confirmationExpiresAt: at + 60000 };
+  await database.query('INSERT INTO golf9_early_access_signups (email_hash, data) VALUES ($1, $2::jsonb)',
+    [row.emailHash, JSON.stringify(row)]);
+  await start();
+  let cookie = '';
+  const post = async (path, body, method = 'POST') => {
+    const response = await fetch(url + '/admin/api/' + path, {
+      method, headers: { 'Content-Type': 'application/json', cookie }, body: JSON.stringify(body),
+      redirect: 'error', signal: AbortSignal.timeout(7000),
+    });
+    assert.equal(response.status, 200, path);
+    cookie ||= response.headers.get('set-cookie').split(';')[0];
+    return response.json();
+  };
+  const login = await post('auth/login', { displayName: 'admin', password: 'admin9' });
+  const verified = login.mfaRequired && await post('auth/mfa/verify', { code: '000000' });
+  if (login.mfaEnrollmentRequired || verified?.mfaEnrollmentRequired) {
+    const setup = await post('auth/mfa/enroll/start', {});
+    await post('auth/mfa/enroll/confirm', { code: generateTotp(setup.secret) });
+  }
+  await t.test('a current journal with an unknown cutoff flags retention only in the authenticated dashboard', async () => {
+    await until(async () => {
+      const { health } = await post('health', undefined, 'GET');
+      const card = health.checks.find(c => c.id === 'privacy-retention');
+      const metrics = Object.fromEntries(card.metrics.map(m => [m.label, m.value]));
+      if (metrics.Retention !== 'Complete') return false;
+      assert.equal(metrics['Extended retention'], 'report');
+      assert.equal(metrics['Withdrawal journal'], 'Backup hold');
+      assert.equal(metrics['Journal storage check'], 'Passed');
+      assert.equal(metrics['Active retention holds'], '0');
+      assert.equal(card.status, 'warning');
+      assert.equal(health.checks.find(c => c.id === 'notifications-support').status, 'healthy');
+      assert.equal(health.checks.find(c => c.id === 'database').status, 'healthy');
+      assert.doesNotMatch(JSON.stringify(card), /fixture|@|records[\\/]/);
+      return true;
+    }, 'authenticated retention check');
+  });
+  const { signup } = await post('early-access/signups/' + row.signupId,
+    { reason: 'Fixture withdrawal', unsubscribe: true }, 'PATCH');
+  assert.equal(signup.consentStatus, 'unsubscribed');
+  await stop();
+  await start();
+  await stop();
+  const stored = (await database.query('SELECT data FROM golf9_early_access_signups')).rows[0].data;
+  assert.equal(stored.consentStatus, 'unsubscribed');
+  assert.equal(stored.confirmationTokenHash, '');
+  const entries = openReviewJournal(env).read();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, 'withdrawal');
+  assert.equal(entries[0].at, stored.unsubscribedAt);
+  assert.ok(!JSON.stringify(entries).includes(row.signupId));
+});
+
 test('restore checks detect reissued alerts, old sessions and superseded case data', { timeout: 60000 }, async t => {
   const { start, stop, database, call } = await isolatedServer(t);
   await start();
@@ -180,7 +245,8 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
     '{"ticketId":"case1","message":"edited","publicAccessRevokedAt":123}'::jsonb)`);
   await database.query(`INSERT INTO golf9_early_access_signups (email_hash, data) VALUES ('synthetic',
     '{"signupId":"preference","consentStatus":"confirmed","testerStage":"declined","platforms":["ios"],
-    "needsReconfirmation":true,"contactEncrypted":"fixture-current","consentRefreshedAt":123}'::jsonb)`);
+    "needsReconfirmation":true,"contactEncrypted":"fixture-current","consentRefreshedAt":123,
+    "createdAt":100,"updatedAt":123}'::jsonb)`);
   await database.query(`UPDATE golf9_users SET data = data ||
     '{"knownDevices":[{"deviceHash":"fixture-device","lastSeenAt":42}]}'::jsonb`);
   const linked = { providerUserId: 'fixture-apple', contactEncrypted: 'fixture-protected', appleGrantsEncrypted: 'fixture-grant' };
@@ -191,7 +257,7 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
   const { data } = (await database.query('SELECT data FROM golf9_users')).rows[0];
   const entry = data.pushNotifications.tokens[0];
   const compare = () => reviewRestore(prior, database);
-  assert.equal((await compare()).status, 'MANUAL_REVIEW');
+  assert.equal((await compare()).reason, 'Independent journal comparison required');
   // Alter only the offline candidate, rolling back every variant, even on failure.
   async function check(name, column, query, params = []) {
     await t.test(name, async () => {
@@ -215,6 +281,14 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
   await change('provider link missing', { authProviders: {} });
   await change('revoked provider link', { authProviders: { apple: linked, google: { providerUserId: 'fixture-google' } } });
   await change('invalid provider list', { authProviders: [] }, null);
+  for (const [field, value] of Object.entries({
+    id: 'fixture-previous', provider: 'google', legacyContact: 'fixture-previous',
+    futureMetadata: { private: 'fixture-previous' }, emailVerified: 'false',
+  })) {
+    await change('same provider, superseded or mistyped ' + field, {
+      authProviders: { apple: { ...linked, [field]: value } },
+    });
+  }
   for (const field of ['providerUserId', 'contactEncrypted', 'appleGrantsEncrypted', 'email', 'displayName', 'emailVerified']) {
     await change('same provider, different ' + field, {
       authProviders: { apple: { ...linked, [field]: field === 'emailVerified' ? true : 'fixture-previous' } },
@@ -240,11 +314,20 @@ test('restore checks detect reissued alerts, old sessions and superseded case da
   await check('same case ID, link still active', 'staleCases',
     "UPDATE golf9_support_tickets SET data = data - 'publicAccessRevokedAt'");
   for (const [field, value] of Object.entries({ testerStage: 'ready', platforms: ['ios','android'],
-    contactEncrypted: 'fixture-prior', needsReconfirmation: false, consentRefreshedAt: 456 })) {
+    contactEncrypted: 'fixture-prior', needsReconfirmation: false, consentRefreshedAt: 456,
+    manageTokenHash: 'fixture-old', manageTokenExpiresAt: 456, pendingManageTokenHash: 'fixture-old',
+    pendingManageTokenExpiresAt: 456, confirmationTokenHash: 'fixture-old', confirmationPurpose: 'update',
+    confirmationExpiresAt: 456, confirmedAt: 456, tags: ['fixture-old'], notes: [{ text: 'fixture-old' }],
+    onboarding: { deviceModel: 'fixture-old' }, source: 'fixture-old', selectedAt: 456, invitedAt: 456,
+    erasedAt: 456, lastConfirmationSentAt: 456, confirmationSendHistory: [456],
+    createdAt: 1, updatedAt: 1, emailHash: 'fixture-other', legacyContact: 'fixture-old',
+    attribution: { legacySource: 'fixture-old' } })) {
     await check('same confirmed status, changed ' + field, 'staleSignups',
       'UPDATE golf9_early_access_signups SET data = data || $1::jsonb', [JSON.stringify({ [field]: value })]);
   }
-  assert.equal((await compare()).status, 'MANUAL_REVIEW');
+  await check('changed activation time without changing consent', 'activationLinks',
+    `UPDATE golf9_early_access_signups SET data = data || '{"activatedAt":456}'::jsonb`);
+  assert.equal((await compare()).reason, 'Independent journal comparison required');
 });
 
 test('web deletion across two sessions and a shared phone leaves other players intact', { timeout: 90000 }, async t => {
@@ -351,7 +434,7 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
   const day = 86400000;
   const at = Date.now();
   const signup = { signupId: 'separate', emailHash: 'synthetic', consentStatus: 'confirmed',
-    consentRefreshedAt: at, activatedUserId: a.id, testerStage: 'activated', activatedAt: at, updatedAt: at };
+    consentRefreshedAt: at, activatedUserId: a.id, testerStage: 'activated', activatedAt: at, createdAt: at, updatedAt: at };
   for (const item of [
     signup,
     { ...signup, signupId: 'keep', emailHash: 'other', activatedUserId: b.id },
@@ -404,10 +487,11 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
   const linked = signups.find(row => row.signupId === 'separate');
   assert.equal(linked.consentStatus, 'confirmed');
   assert.ok(!linked.activatedUserId && !linked.activatedAt, 'Deleted player still linked to signup');
+  assert.ok(linked.updatedAt > signup.updatedAt, 'Detaching the deleted player must supersede the backup');
   assert.ok(signups.some(row => row.signupId === 'keep' && row.activatedUserId === b.id));
   assert.ok(signups.some(row => row.signupId === 'unsub' && row.erasedAt && !row.contactEncrypted));
   const prior = await PGlite.create({ loadDataDir: backup });
-  const journal = createWithdrawalJournal(env);
+  const journal = openReviewJournal(env);
   try {
     const entries = journal.read();
     assert.ok(entries.some(e => e.kind === 'player'));
@@ -428,8 +512,12 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
     t.diagnostic('Copied journal detected three conflicts; independent SQL comparison caught the stale journal gap');
     assert.equal((await reviewRestore(prior)).status, 'HOLD');
     assert.equal((await reviewRestore(prior, prior)).status, 'HOLD');
-    assert.deepEqual(await reviewRestore(prior, database), { status: 'HOLD', counts: {
-      missingPlayers: 1, staleSessions: 1, legacyCases: 0, staleCases: 1, staleSignups: 2, activationLinks: 1,
+    // The anonymized replacement case and history created after the backup
+    // need reconciliation too, separately from records that must not return.
+    // Pending, suppressed and detached records are stale. The unaffected
+    // player's signup still matches across restart and legacy normalization.
+    assert.deepEqual(await reviewRestore(prior, database), { status: 'HOLD', laterOnly: { cases: 1, history: 3 }, counts: {
+      missingPlayers: 1, staleSessions: 1, legacyCases: 0, staleCases: 1, staleSignups: 3, activationLinks: 1,
       staleHistory: 0,
     } });
     // Only the synthetic clone is writable for this fault-injection test.
@@ -439,7 +527,64 @@ test('isolated SQL lifecycle, cold restarts and restore rehearsal', { timeout: 9
   }
   const fresh = await PGlite.create({ loadDataDir: await database.dumpDataDir() });
   try {
-    assert.equal((await reviewRestore(fresh, database, { journal, env })).status, 'MANUAL_REVIEW');
+    const restored = await snapshotJournal(t, env);
+    const verify = (source, trustedJournal) => reviewRestore(fresh, database, { journal: source, trustedJournal, env });
+    const full = journal.read();
+    assert.ok(full.length > 0);
+    await t.test('matching SQL requires two journal sources and never approves cutover', async () => {
+      for (const args of [[], [journal], [journal, journal], [journal, openReviewJournal(env)]]) {
+        const blocked = await verify(...args);
+        assert.equal(blocked.status, 'HOLD');
+        assert.equal(blocked.reason, 'Independent journal comparison required');
+      }
+      assert.equal((await verify(restored, journal)).status, 'MANUAL_REVIEW');
+    });
+    // Two copies may share the same incomplete redaction. An erasure marker
+    // alone is not evidence that the contact or activation data is gone.
+    for (const [field, value] of Object.entries({
+      contactEncrypted: 'fixture-old', pendingContactEncrypted: 'fixture-old',
+      manageTokenHash: 'fixture-old', activatedUserId: b.id, notes: [{ text: 'fixture-old' }],
+      consentHistory: [{ type: 'unsubscribed', at, ipHash: 'fixture-old' }],
+      legacyContact: 'fixture-old', consentStatus: 'confirmed', erasedAt: 'invalid',
+      confirmationPurpose: 'fixture-old', emailHash: 'fixture-old', confirmedAt: { contact: 'fixture-old' },
+      policyVersion: { contact: 'fixture-old' },
+      nestedHistory: [{ type: 'unsubscribed', at, policyVersion: { contact: 'fixture-old' } }],
+      unrecognizedEvent: [{ type: 'fixture-old', at }],
+    })) {
+      await t.test('matching erased signups still contain ' + field, async () => {
+        const key = ['nestedHistory', 'unrecognizedEvent'].includes(field) ? 'consentHistory' : field;
+        for (const db of [fresh, database]) await db.query('BEGIN');
+        try {
+          for (const db of [fresh, database]) {
+            const changed = await db.query(
+              "UPDATE golf9_early_access_signups SET data = data || $1::jsonb WHERE data->>'signupId'='unsub'",
+              [JSON.stringify({ [key]: value })]);
+            assert.equal(changed.affectedRows, 1);
+          }
+          const report = await verify(restored, journal);
+          assert.equal(report.status, 'HOLD');
+          assert.equal(report.counts?.incompleteErasures, 1);
+          assert.doesNotMatch(JSON.stringify(report), /fixture-|unsub|contactEncrypted|ipHash/);
+        } finally {
+          for (const db of [fresh, database]) await db.query('ROLLBACK');
+        }
+      });
+    }
+    await t.test('a valid old journal cannot pass against current SQL, in either direction', async () => {
+      const stale = await verify(olderJournal, journal);
+      const inverse = await verify(restored, olderJournal);
+      assert.equal(stale.status, 'HOLD');
+      assert.equal(inverse.status, 'HOLD');
+      assert.ok(stale.counts.missingJournalEvents > 0);
+      assert.equal(stale.counts.missingJournalEvents, inverse.counts.extraJournalEvents);
+      assert.ok(!JSON.stringify([stale, inverse]).includes(full[0].ref));
+    });
+    await t.test('changed times and repeated withdrawals cannot hide behind equal ID sets', async () => {
+      assert.deepEqual(journalDifference(full, [...full, full[0]]), { missing: 1, extra: 0 });
+      const edited = [{ ...full[0], at: full[0].at + 1 }, ...full.slice(1)];
+      assert.deepEqual(journalDifference(full, edited), { missing: 1, extra: 1 });
+      assert.deepEqual(journalDifference(full, full.slice().reverse()), { missing: 0, extra: 0 });
+    });
     const wrongKey = { ...env, SERVER_TOKEN_SECRET: 'different-fixture-key' };
     const mismatch = await reviewRestore(fresh, database, { journal: createWithdrawalJournal(wrongKey), env: wrongKey });
     assert.equal(mismatch.status, 'HOLD');

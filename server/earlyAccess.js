@@ -333,6 +333,9 @@ function eraseEarlyAccessPii(signup, at, eventType = 'erased') {
   signup.erasedAt = at;
   signup.updatedAt = at;
   addConsentEvent(signup, eventType, at);
+  // A suppression record must not carry unrecognized legacy contact fields.
+  const kept = normalizeSignup(signup);
+  for (const key of Object.keys(signup)) if (!Object.hasOwn(kept, key)) delete signup[key];
 }
 
 export function submitEarlyAccessSignup(store, body = {}, options = {}) {
@@ -355,6 +358,10 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
   if (signup?.lastConfirmationSentAt && at - signup.lastConfirmationSentAt < CONFIRMATION_COOLDOWN_MS) {
     return { ok: true, queued: false, throttled: true };
   }
+  // If cleanup is overdue, don't let another form submission postpone it.
+  // After cleanup a fresh request can still be made against the suppression.
+  const deadline = signup ? consentCleanupDeadline(signup) : Infinity;
+  if (deadline <= at) return { ok: true, queued: false };
 
   const confirmationToken = crypto.randomBytes(32).toString('base64url');
   if (!signup) {
@@ -375,8 +382,8 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
     });
     store.signups.push(signup);
   } else {
-    const currentContact = decryptEarlyAccessContact(signup.contactEncrypted, options.env) || {};
-    const rejoining = signup.consentStatus === 'unsubscribed' || signup.erasedAt;
+    const rejoining = !!(signup.unsubscribedAt || signup.consentStatus === 'unsubscribed' || signup.erasedAt);
+    const currentContact = rejoining ? {} : decryptEarlyAccessContact(signup.contactEncrypted, options.env) || {};
     const manageToken = crypto.randomBytes(32).toString('base64url');
     const nextContactEncrypted = encryptEarlyAccessContact(newContact(
       email,
@@ -403,16 +410,25 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
       signup.manageTokenExpiresAt = at + MANAGE_TOKEN_TTL_MS;
       signup.pendingManageTokenHash = '';
       signup.pendingManageTokenExpiresAt = null;
-      signup.confirmationPurpose = signup.consentStatus === 'unsubscribed' ? 'resubscribe' : 'signup';
+      // A form submission alone cannot clear a prior withdrawal or extend a renewal.
+      if (rejoining) {
+        signup.unsubscribedAt ||= signup.erasedAt || signup.updatedAt || at;
+        signup.onboarding = null;
+        signup.testerStage = 'declined';
+        signup.activatedAt = null;
+        signup.activatedUserId = null;
+        signup.invitedAt = null;
+        signup.selectedAt = null;
+      }
+      signup.confirmationPurpose = rejoining ? 'resubscribe' : signup.needsReconfirmation ? 'reconfirm' : 'signup';
       signup.consentStatus = 'pending';
-      signup.needsReconfirmation = false;
       signup.erasedAt = null;
     }
     signup.updatedAt = at;
   }
 
   signup.confirmationTokenHash = tokenHash(confirmationToken, options.env, 'confirmation');
-  signup.confirmationExpiresAt = at + CONFIRMATION_TTL_MS;
+  signup.confirmationExpiresAt = Math.min(at + CONFIRMATION_TTL_MS, deadline);
   signup.lastConfirmationSentAt = at;
   signup.confirmationSendHistory.push(at);
   signup.confirmationSendHistory = signup.confirmationSendHistory.slice(-10);
@@ -430,7 +446,7 @@ export function confirmEarlyAccessSignup(store, token, options = {}) {
   const at = nowValue(options);
   const hash = tokenHash(token, options.env, 'confirmation');
   const signup = store.signups.find(item => item.confirmationTokenHash && secureEqual(item.confirmationTokenHash, hash));
-  if (!signup || !signup.confirmationExpiresAt || signup.confirmationExpiresAt < at) {
+  if (!confirmationActive(signup, at)) {
     return { error: 'This confirmation link is invalid or has expired.' };
   }
   if (signup.pendingContactEncrypted) signup.contactEncrypted = signup.pendingContactEncrypted;
@@ -460,6 +476,29 @@ export function confirmEarlyAccessSignup(store, token, options = {}) {
     policyVersion: signup.policyVersion,
   });
   return { ok: true, signup };
+}
+
+function consentCleanupDeadline(signup) {
+  if (signup.needsReconfirmation) return signup.reconfirmationRequestedAt
+    ? signup.reconfirmationRequestedAt + PENDING_RETENTION_MS : 0;
+  if (signup.unsubscribedAt && !signup.erasedAt) {
+    const cutoff = signup.unsubscribedAt + UNSUBSCRIBED_PII_RETENTION_MS;
+    if (signup.consentStatus !== 'pending' || signup.confirmationPurpose !== 'resubscribe'
+        || !(signup.lastConfirmationSentAt >= cutoff)) return cutoff;
+  }
+  return Infinity;
+}
+
+function confirmationActive(signup, at) {
+  if (!signup?.confirmationTokenHash || !signup.confirmationExpiresAt || signup.confirmationExpiresAt <= at
+      || signup.erasedAt || signup.consentStatus === 'unsubscribed') return false;
+  return consentCleanupDeadline(signup) > at;
+}
+
+export function canSendEarlyAccessConfirmation(store, message, options = {}) {
+  const signup = store.signups.find(item => item.signupId === message.signup?.signupId);
+  return confirmationActive(signup, nowValue(options)) && !!message.confirmationToken
+    && secureEqual(signup.confirmationTokenHash, tokenHash(message.confirmationToken, options.env, 'confirmation'));
 }
 
 function findByManageToken(store, token, options = {}) {
@@ -540,25 +579,29 @@ export function unsubscribeEarlyAccess(store, token, options = {}) {
   normalizeEarlyAccessStore(store);
   const signup = findByManageToken(store, token, options) || findByUnsubscribeToken(store, token, options);
   if (!signup) return { ok: true };
-  const at = nowValue(options);
+  withdrawConsent(signup, nowValue(options), options.onWithdrawal);
+  return { ok: true, signup };
+}
+
+function withdrawConsent(signup, at, onWithdrawal) {
   if (signup.consentStatus !== 'unsubscribed') {
     // A previous confirmation or preferences link cannot undo an opt-out.
     discardPendingUpdate(signup);
     signup.needsReconfirmation = false;
     signup.reconfirmationRequestedAt = null;
     signup.consentStatus = 'unsubscribed';
-    signup.unsubscribedAt = at;
+    signup.unsubscribedAt ||= at;
     signup.testerStage = 'declined';
     signup.updatedAt = at;
     addConsentEvent(signup, 'unsubscribed', at);
+    onWithdrawal?.(signup.signupId, at);
   }
-  return { ok: true, signup };
 }
 
 export function completeEarlyAccessOnboarding(store, token, body = {}, options = {}) {
   normalizeEarlyAccessStore(store);
   const signup = findByManageToken(store, token, options);
-  if (!signup || signup.consentStatus !== 'confirmed') return { error: 'This onboarding link is invalid or no longer active.' };
+  if (!currentConsent(signup, nowValue(options))) return { error: 'This onboarding link is invalid or no longer active.' };
   if (!['selected', 'onboarding', 'ready'].includes(signup.testerStage)) return { error: 'This signup has not been selected for a testing wave.' };
   if (body.acknowledged !== true) return { error: 'Acknowledge the testing expectations to continue.' };
   const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
@@ -583,7 +626,7 @@ export function completeEarlyAccessOnboarding(store, token, body = {}, options =
 export function validateEarlyAccessFeedback(store, token, body = {}, options = {}) {
   normalizeEarlyAccessStore(store);
   const signup = findByManageToken(store, token, options);
-  if (!signup || signup.consentStatus !== 'confirmed') return { error: 'This feedback link is invalid or no longer active.' };
+  if (!currentConsent(signup, nowValue(options))) return { error: 'This feedback link is invalid or no longer active.' };
   const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
   if (!contact) return { error: 'Early-access contact information is unavailable.' };
   const category = ['bug', 'gameplay', 'performance', 'account_install', 'other'].includes(body.category) ? body.category : 'other';
@@ -686,7 +729,14 @@ export function updateEarlyAccessSignup(store, signupId, patch = {}, admin = nul
   normalizeEarlyAccessStore(store);
   const signup = store.signups.find(item => item.signupId === String(signupId || ''));
   if (!signup) return { error: 'Early-access signup not found.' };
+  if (signup.erasedAt) return { error: 'Erased signups are read-only.' };
   const at = nowValue(options);
+  if (patch.unsubscribe === true) {
+    // The authorized staff action is scoped by signup ID, not by the age
+    // of a participant's personal preferences link or other edits in the UI.
+    withdrawConsent(signup, at, options.onWithdrawal);
+    return { signup: publicSignup(signup, options.env, options.includePii !== false) };
+  }
   if (patch.testerStage !== undefined) {
     if (!EARLY_ACCESS_TESTER_STAGES.includes(patch.testerStage)) return { error: 'Invalid tester stage.' };
     if (signup.consentStatus !== 'confirmed' && !['waitlisted', 'declined'].includes(patch.testerStage)) {
@@ -708,7 +758,6 @@ export function updateEarlyAccessSignup(store, signupId, patch = {}, admin = nul
     adminName: safeEarlyAccessText(admin?.displayName || 'Admin', 80),
     createdAt: at,
   });
-  if (patch.unsubscribe === true) unsubscribeEarlyAccess(store, decryptEarlyAccessContact(signup.contactEncrypted, options.env)?.manageToken, options);
   signup.updatedAt = at;
   return { signup: publicSignup(signup, options.env, options.includePii !== false) };
 }
@@ -779,13 +828,50 @@ export function updateEarlyAccessCampaign(store, campaignId, body = {}, options 
   return { campaign };
 }
 
-function signupEligibleForCampaign(signup, campaign, at) {
-  if (signup.consentStatus !== 'confirmed' || signup.needsReconfirmation || !signup.contactEncrypted) return false;
-  if (signup.consentRefreshedAt && signup.consentRefreshedAt + CONSENT_TTL_MS <= at) return false;
-  if (campaign.targetPlatform !== 'all' && !signup.platforms.includes(campaign.targetPlatform)) return false;
-  if (campaign.type === 'selection') return signup.testerStage === 'waitlisted';
+function currentConsent(signup, at) {
+  return signup?.consentStatus === 'confirmed' && !signup.needsReconfirmation && !signup.erasedAt && !signup.unsubscribedAt
+    && signup.testerStage !== 'declined' && Number.isSafeInteger(signup.consentRefreshedAt)
+    && signup.consentRefreshedAt > 0 && signup.consentRefreshedAt <= at
+    && signup.consentRefreshedAt + CONSENT_TTL_MS > at;
+}
+
+function signupEligibleForCampaign(signup, campaign, at, queued = false) {
+  if (!currentConsent(signup, at) || !signup.contactEncrypted) return false;
+  if (campaign.targetPlatform !== 'all' && !signup.platforms?.includes(campaign.targetPlatform)) return false;
+  if (campaign.type === 'selection') return signup.testerStage === (queued ? 'selected' : 'waitlisted');
   if (campaign.type === 'access') return signup.testerStage === 'ready';
-  return signup.testerStage !== 'declined';
+  return true;
+}
+
+export function canDeliverEarlyAccess(campaign, signup, delivery, at = Date.now()) {
+  return !!campaign && !campaign.cancelledAt && ['scheduled', 'sending'].includes(campaign.status)
+    && !!signup && signup.signupId === delivery.signupId && campaign.campaignId === delivery.campaignId
+    && signupEligibleForCampaign(signup, campaign, at, true)
+    && signup.consentRefreshedAt <= delivery.createdAt;
+}
+
+// The database owns the delivery lease, not the live consent decision.
+// A claim must never import or recreate a deleted signup or cancelled wave.
+export function currentQueueRecipient(store, campaign, delivery, persisted, at = Date.now()) {
+  const signup = store.signups.find(row => row.signupId === delivery.signupId);
+  if (delivery.status !== 'sending' || !Number.isSafeInteger(delivery.leaseExpiresAt) || delivery.leaseExpiresAt <= at
+      || !store.deliveries.includes(delivery) || !store.campaigns.includes(campaign)
+      || !canDeliverEarlyAccess(campaign, signup, delivery, at)
+      || !canDeliverEarlyAccess(campaign, persisted, delivery, at)
+      || persisted.emailHash !== signup.emailHash || persisted.consentRefreshedAt !== signup.consentRefreshedAt
+      || persisted.contactEncrypted !== signup.contactEncrypted) return null;
+  return signup;
+}
+
+export function skipEarlyAccessDelivery(store, campaign, delivery, at = Date.now()) {
+  delivery.status = 'skipped';
+  delivery.lastError = !campaign ? 'Campaign missing.' : campaign.status === 'cancelled'
+    ? 'Campaign cancelled.' : 'Recipient is no longer eligible.';
+  delivery.leaseExpiresAt = null;
+  delivery.inviteCode = null;
+  delivery.inviteCodeEncrypted = '';
+  delivery.updatedAt = at;
+  if (campaign && campaign.status !== 'cancelled') updateCampaignCompletion(store, campaign, at);
 }
 
 export function earlyAccessCampaignRecipients(store, campaign, options = {}) {
@@ -886,9 +972,15 @@ export function retryEarlyAccessCampaignFailures(store, campaignId, options = {}
   normalizeEarlyAccessStore(store);
   const campaign = store.campaigns.find(item => item.campaignId === String(campaignId || ''));
   if (!campaign) return { error: 'Campaign not found.' };
+  if (campaign.status === 'cancelled' || campaign.cancelledAt) return { status: 409, error: 'Cancelled campaigns cannot be retried.' };
   const at = nowValue(options);
   let count = 0;
   for (const delivery of store.deliveries.filter(item => item.campaignId === campaign.campaignId && item.status === 'failed')) {
+    const signup = store.signups.find(row => row.signupId === delivery.signupId);
+    if (!canDeliverEarlyAccess({ ...campaign, status: 'sending' }, signup, delivery, at)) {
+      skipEarlyAccessDelivery(store, campaign, delivery, at);
+      continue;
+    }
     delivery.status = 'queued';
     delivery.attempts = 0;
     delivery.nextAttemptAt = at;
@@ -896,7 +988,11 @@ export function retryEarlyAccessCampaignFailures(store, campaignId, options = {}
     delivery.updatedAt = at;
     count += 1;
   }
-  if (count) campaign.status = 'sending';
+  if (count) {
+    campaign.status = 'sending';
+    campaign.updatedAt = at;
+    campaign.completedAt = null;
+  }
   return { campaign, count };
 }
 
@@ -913,10 +1009,8 @@ export function claimEarlyAccessDelivery(store, options = {}) {
   if (!delivery) return null;
   const campaign = store.campaigns.find(item => item.campaignId === delivery.campaignId);
   const signup = store.signups.find(item => item.signupId === delivery.signupId);
-  if (!campaign || !signup || campaign.status === 'cancelled' || signup.consentStatus !== 'confirmed') {
-    delivery.status = 'skipped';
-    delivery.lastError = !campaign ? 'Campaign missing.' : !signup ? 'Signup missing.' : campaign.status === 'cancelled' ? 'Campaign cancelled.' : 'Recipient is not subscribed.';
-    delivery.updatedAt = at;
+  if (!canDeliverEarlyAccess(campaign, signup, delivery, at)) {
+    skipEarlyAccessDelivery(store, campaign, delivery, at);
     return null;
   }
   delivery.status = 'sending';
@@ -951,16 +1045,17 @@ export function completeEarlyAccessDelivery(store, deliveryId, options = {}) {
   delivery.inviteCode = null;
   delivery.inviteCodeEncrypted = '';
   delivery.updatedAt = at;
-  if (campaign && signup) {
+  const advanceSignup = canDeliverEarlyAccess(campaign, signup, delivery, at);
+  if (advanceSignup) {
     if (campaign.type === 'selection') signup.testerStage = 'onboarding';
     if (campaign.type === 'access') {
       signup.testerStage = 'invited';
       signup.invitedAt = at;
     }
     signup.updatedAt = at;
-    updateCampaignCompletion(store, campaign, at);
   }
-  return { delivery, campaign, signup };
+  if (campaign && campaign.status !== 'cancelled') updateCampaignCompletion(store, campaign, at);
+  return { delivery, campaign, signup: advanceSignup ? signup : undefined };
 }
 
 export function failEarlyAccessDelivery(store, deliveryId, error, options = {}) {
@@ -968,6 +1063,14 @@ export function failEarlyAccessDelivery(store, deliveryId, error, options = {}) 
   const delivery = store.deliveries.find(item => item.deliveryId === String(deliveryId || ''));
   if (!delivery) return { error: 'Delivery not found.' };
   const at = nowValue(options);
+  const campaign = store.campaigns.find(item => item.campaignId === delivery.campaignId);
+  // A failed write of a skip or cancellation isn't a transport retry.
+  if (delivery.status !== 'sending') return { delivery, campaign };
+  const signup = store.signups.find(item => item.signupId === delivery.signupId);
+  if (!canDeliverEarlyAccess(campaign, signup, delivery, at)) {
+    skipEarlyAccessDelivery(store, campaign, delivery, at);
+    return { delivery, campaign };
+  }
   delivery.leaseExpiresAt = null;
   delivery.lastError = redactEarlyAccessError(error?.message || error || 'Email delivery failed.', 300);
   delivery.updatedAt = at;
@@ -977,7 +1080,6 @@ export function failEarlyAccessDelivery(store, deliveryId, error, options = {}) 
     delivery.status = 'queued';
     delivery.nextAttemptAt = at + Math.min(60 * 60 * 1000, (2 ** delivery.attempts) * 60 * 1000);
   }
-  const campaign = store.campaigns.find(item => item.campaignId === delivery.campaignId);
   if (campaign) updateCampaignCompletion(store, campaign, at);
   return { delivery, campaign };
 }
@@ -985,8 +1087,8 @@ export function failEarlyAccessDelivery(store, deliveryId, error, options = {}) 
 export function markEarlyAccessActivated(store, signupId, userId, options = {}) {
   normalizeEarlyAccessStore(store);
   const signup = store.signups.find(item => item.signupId === String(signupId || ''));
-  if (!signup) return null;
   const at = nowValue(options);
+  if (!currentConsent(signup, at) || signup.testerStage !== 'invited') return null;
   signup.testerStage = 'activated';
   signup.activatedAt = at;
   signup.activatedUserId = String(userId || '');
@@ -1037,7 +1139,8 @@ function deliveryInviteCode(delivery, env) {
   return legacyInvite;
 }
 
-export function earlyAccessConfirmationEmail({ email, firstName, confirmationToken, baseUrl }) {
+export function earlyAccessConfirmationEmail({ email, firstName, confirmationToken, baseUrl, expiresAt }) {
+  const expiry = expiresAt ? 'This link expires on ' + new Date(expiresAt).toUTCString() + '.' : 'This link expires in 48 hours.';
   const confirmationUrl = linkWithFragment(baseUrl, '/early-access/confirm', confirmationToken);
   const greeting = firstName ? `Hello ${firstName},` : 'Hello,';
   return {
@@ -1049,10 +1152,10 @@ export function earlyAccessConfirmationEmail({ email, firstName, confirmationTok
       'Confirm that you want early-access and testing updates for Nine Below by Potterwell:',
       confirmationUrl,
       '',
-      'This link expires in 48 hours. Signing up does not guarantee selection for a testing wave.',
+      expiry + ' Signing up does not guarantee selection for a testing wave.',
       `Privacy: ${String(baseUrl || '').replace(/\/$/, '')}/privacy`,
     ].join('\n'),
-    html: `<!doctype html><html><body style="font-family:Arial,sans-serif;background:#07182a;color:#eef6f3;padding:28px"><main style="max-width:620px;margin:auto;background:#10223d;padding:32px;border-radius:10px"><p style="color:#f4c55c;font-weight:700">A Potterwell game</p><h1 style="margin:0 0 20px">Confirm Nine Below early access</h1><p>${escapeHtml(greeting)}</p><p>Confirm that you want early-access and testing updates for Nine Below by Potterwell.</p><p><a href="${escapeHtml(confirmationUrl)}" style="display:inline-block;background:#57dda8;color:#061421;padding:14px 20px;border-radius:6px;font-weight:700;text-decoration:none">Confirm my signup</a></p><p style="color:#b9c8d2">This link expires in 48 hours. Signing up does not guarantee selection for a testing wave.</p><p><a href="${escapeHtml(String(baseUrl || '').replace(/\/$/, ''))}/privacy" style="color:#5bc5ee">Privacy policy</a></p></main></body></html>`,
+    html: `<!doctype html><html><body style="font-family:Arial,sans-serif;background:#07182a;color:#eef6f3;padding:28px"><main style="max-width:620px;margin:auto;background:#10223d;padding:32px;border-radius:10px"><p style="color:#f4c55c;font-weight:700">A Potterwell game</p><h1 style="margin:0 0 20px">Confirm Nine Below early access</h1><p>${escapeHtml(greeting)}</p><p>Confirm that you want early-access and testing updates for Nine Below by Potterwell.</p><p><a href="${escapeHtml(confirmationUrl)}" style="display:inline-block;background:#57dda8;color:#061421;padding:14px 20px;border-radius:6px;font-weight:700;text-decoration:none">Confirm my signup</a></p><p style="color:#b9c8d2">${escapeHtml(expiry)} Signing up does not guarantee selection for a testing wave.</p><p><a href="${escapeHtml(String(baseUrl || '').replace(/\/$/, ''))}/privacy" style="color:#5bc5ee">Privacy policy</a></p></main></body></html>`,
   };
 }
 
@@ -1114,8 +1217,9 @@ function csvCell(value) {
 }
 
 export function earlyAccessCsv(store, query = {}, options = {}) {
+  const at = nowValue(options);
   const signups = adminEarlyAccessSignups(store, { ...query, limit: 5000 }, options)
-    .filter(item => item.consentStatus === 'confirmed' && item.email);
+    .filter(item => currentConsent(item, at) && item.email);
   if (query.format === 'google-play') {
     const rows = signups.filter(item => item.platforms.includes('android')).map(item => item.platformEmail || item.email);
     return rows.join('\r\n');
@@ -1170,14 +1274,18 @@ export function applyEarlyAccessRetention(store, options = {}) {
       erased += 1;
       erasedSignupIds.push(signup.signupId);
     }
-    if (signup.consentStatus === 'unsubscribed' && signup.unsubscribedAt && !signup.erasedAt && signup.unsubscribedAt + UNSUBSCRIBED_PII_RETENTION_MS <= at) {
+    const withdrawalCutoff = signup.unsubscribedAt + UNSUBSCRIBED_PII_RETENTION_MS;
+    const activeRejoin = signup.consentStatus === 'pending' && signup.confirmationPurpose === 'resubscribe'
+      && signup.lastConfirmationSentAt >= withdrawalCutoff && confirmationActive(signup, at);
+    if (signup.unsubscribedAt && !signup.erasedAt && withdrawalCutoff <= at && !activeRejoin) {
       eraseEarlyAccessPii(signup, at, 'pii_retention_erased');
       erased += 1;
       erasedSignupIds.push(signup.signupId);
     }
   }
   store.signups = store.signups.filter(signup => {
-    const expiredPending = signup.consentStatus === 'pending' && !signup.needsReconfirmation && signup.confirmationExpiresAt && signup.confirmationExpiresAt + PENDING_RETENTION_MS <= at;
+    const expiredPending = signup.consentStatus === 'pending' && !signup.unsubscribedAt && !signup.needsReconfirmation
+      && signup.confirmationExpiresAt && signup.confirmationExpiresAt + PENDING_RETENTION_MS <= at;
     const expiredSuppression = signup.consentStatus === 'unsubscribed' && signup.unsubscribedAt && signup.unsubscribedAt + SUPPRESSION_RETENTION_MS <= at;
     if (expiredPending || expiredSuppression) {
       removed += 1;

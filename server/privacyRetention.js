@@ -1,8 +1,8 @@
 import { rollUpRankedResults } from './clubStandings.js';
+import { retentionHolds, unavailableHoldsReport } from './retentionReport.js';
 
 const DAY = 86_400_000;
 const valid = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15;
-const classes = new Set(['case', 'ban', 'invite', 'audit', 'delivery', 'mail', 'result', 'announcement', 'clubLedger']);
 
 function anniversary(time, years) {
   const d = new Date(time);
@@ -10,23 +10,6 @@ function anniversary(time, years) {
   d.setUTCFullYear(d.getUTCFullYear() + years);
   if (d.getUTCMonth() !== month) d.setUTCDate(0); // Feb 29 → Feb 28
   return d.getTime();
-}
-
-function readHolds(raw, at) {
-  const rows = JSON.parse(raw ?? '[]');
-  if (!Array.isArray(rows)) throw new Error('Invalid retention holds');
-  const held = new Set();
-  for (const row of rows) {
-    if (!classes.has(row?.type) || ![row.id, row.purpose, row.custodian].every(v => typeof v === 'string' && v.trim())
-      || !valid(row.expiresAt) || !valid(row.reviewAt) || row.reviewAt > at + 90 * DAY || row.reviewAt > row.expiresAt) {
-      throw new Error('Invalid retention hold');
-    }
-    if (row.expiresAt > at) {
-      if (row.reviewAt <= at) throw new Error('Retention hold review overdue');
-      held.add(row.type + ':' + row.id);
-    }
-  }
-  return held;
 }
 
 export function expireRoomChat(room, at) {
@@ -38,14 +21,12 @@ export function expireRoomChat(room, at) {
 export function sweepPrivacy(state, at, env = process.env) {
   if (!valid(at)) throw new Error('Invalid retention clock');
   let mode = env.PRIVACY_RETENTION_MODE ?? 'report';
-  let holds;
-  try {
-    holds = readHolds(env.PRIVACY_RETENTION_HOLDS, at);
-    if (!['report', 'enforce'].includes(mode)) mode = 'blocked';
-  } catch {
-    mode = 'blocked';
-    holds = new Set();
-  }
+  const holds = retentionHolds(env.PRIVACY_RETENTION_HOLDS, at);
+  if (!holds) return {
+    summary: unavailableHoldsReport(), changed: false,
+    disposal: { deliveryIds: [], deliveryCutoff: null, auditIds: [], auditThrough: null },
+  };
+  if (!['report', 'enforce'].includes(mode)) mode = 'blocked';
   const enforce = mode === 'enforce';
   const counts = {};
   const count = name => { counts[name] = (counts[name] || 0) + 1; };

@@ -561,6 +561,8 @@ test('postgres queue completion updates only lifecycle fields on a still-consent
     campaign: { campaignId: 'campaign-1', updatedAt: 10 },
     signup: {
       emailHash: 'hash-1',
+      signupId: 'signup-1',
+      consentRefreshedAt: 5,
       testerStage: 'invited',
       invitedAt: 10,
       updatedAt: 10,

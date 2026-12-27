@@ -4,6 +4,8 @@ import { createRetentionJob } from '../retentionJob.js';
 import {
   adminEarlyAccessSignups,
   applyEarlyAccessRetention,
+  canSendEarlyAccessConfirmation,
+  cancelEarlyAccessCampaign,
   claimEarlyAccessDelivery,
   completeEarlyAccessDelivery,
   completeEarlyAccessOnboarding,
@@ -11,13 +13,16 @@ import {
   createEarlyAccessCampaign,
   decryptEarlyAccessContact,
   earlyAccessCsv,
+  earlyAccessConfirmationEmail,
   earlyAccessPreferences,
   earlyAccessSecurityStatus,
   encryptEarlyAccessContact,
+  eraseEarlyAccessSignup,
   failEarlyAccessDelivery,
   markEarlyAccessActivated,
   normalizeEarlyAccessStore,
   renderEarlyAccessCampaignEmail,
+  retryEarlyAccessCampaignFailures,
   scheduleEarlyAccessCampaign,
   submitEarlyAccessSignup,
   unsubscribeEarlyAccess,
@@ -85,7 +90,7 @@ test('failed retention retries the same batch without overlapping or sending bef
   assert.equal(batches.length, 1);
   resume();
   await first;
-  assert.deepEqual(job.status(), { retry: true, running: false, lastCompletedAt: null });
+  assert.deepEqual(job.status(), { retry: true, running: false, lastCompletedAt: null, nextAt: now + 60_000 });
   now += 59_999;
   await job.run();
   assert.equal(batches.length, 1);
@@ -95,7 +100,7 @@ test('failed retention retries the same batch without overlapping or sending bef
   assert.deepEqual(batches[0].removedSignupIds, [pending.signup.signupId]);
   assert.deepEqual(batches[0], batches[1]);
   assert.deepEqual(notices, [signup.signupId]);
-  assert.deepEqual(job.status(), { retry: false, running: false, lastCompletedAt: now });
+  assert.deepEqual(job.status(), { retry: false, running: false, lastCompletedAt: now, nextAt: now + day });
   now += day - 1;
   await job.run();
   assert.equal(job.status().lastCompletedAt, now - day + 1);
@@ -237,6 +242,65 @@ test('preferences, unsubscribe, resubscribe, onboarding, and feedback preserve c
   assert.equal(feedback.feedback.severity, 'blocking');
 });
 
+test('staff can honor a withdrawal after the participant link expires, without changing other fields', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const at = signup.manageTokenExpiresAt + 1;
+  const pending = submitEarlyAccessSignup(store, signupBody(), { env, now: at - 2 });
+  const patch = { unsubscribe: true, tags: ['not-applicable'], testerStage: 'ready' };
+  const result = updateEarlyAccessSignup(store, signup.signupId, patch, null, { env, now: at, includePii: false });
+  assert.equal(result.signup.consentStatus, 'unsubscribed');
+  assert.equal(result.signup.testerStage, 'declined');
+  assert.equal(result.signup.unsubscribedAt, at);
+  assert.deepEqual(result.signup.tags, []);
+  assert.ok(confirmEarlyAccessSignup(store, pending.confirmationToken, { env, now: at + 1 }).error);
+  assert.equal(updateEarlyAccessSignup(store, signup.signupId, patch, null, { env, now: at + 2 }).signup.unsubscribedAt, at);
+  assert.equal(applyEarlyAccessRetention(store, { env, now: at + 30 * 86400000 }).erased, 1);
+});
+
+function queuedSelection() {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const { campaign } = createEarlyAccessCampaign(store, {
+    type: 'selection', subject: 'Fixture', heading: 'Fixture', body: 'Fixture selection.',
+    targetPlatform: 'android',
+  }, null, { now: 2_000_000 });
+  const { deliveries } = scheduleEarlyAccessCampaign(store, campaign.campaignId, null, { env, now: 2_001_000 });
+  return { store, signup, campaign, delivery: deliveries[0] };
+}
+
+test('an erased signup cannot gain an admin note, activation or delayed delivery details', () => {
+  const { store, signup, campaign, delivery } = queuedSelection();
+  assert.ok(claimEarlyAccessDelivery(store, { now: 2_001_001 }));
+  signup.legacyContact = 'fixture-old';
+  eraseEarlyAccessSignup(store, signup.signupId, { env, now: 2_002_000 });
+  assert.equal('legacyContact' in signup, false);
+  normalizeEarlyAccessStore(store);
+  const baseline = structuredClone(signup);
+  assert.ok(updateEarlyAccessSignup(store, signup.signupId, { note: 'do not save' }, null, { env }).error);
+  assert.equal(markEarlyAccessActivated(store, signup.signupId, 'player', { now: 2_003_000 }), null);
+  completeEarlyAccessDelivery(store, delivery.deliveryId, { now: 2_004_000 });
+  assert.equal(campaign.status, 'completed');
+  assert.deepEqual(signup, baseline);
+});
+
+for (const reason of ['expired', 'declined', 'reconfirmed', 'other platform', 'erased', 'no consent date']) {
+  test('queued selection checks current consent at send: ' + reason, () => {
+    const { store, signup, campaign, delivery } = queuedSelection();
+    const at = signup.consentRefreshedAt + 730 * 86400000;
+    if (reason === 'declined') signup.testerStage = 'declined';
+    if (reason === 'reconfirmed') signup.consentRefreshedAt = at - 2;
+    if (reason === 'other platform') signup.platforms = ['ios'];
+    if (reason === 'erased') signup.erasedAt = at - 2;
+    if (reason === 'no consent date') signup.consentRefreshedAt = null;
+    delivery.inviteCodeEncrypted = 'unused-fixture';
+    assert.equal(claimEarlyAccessDelivery(store, { now: reason === 'expired' ? at : at - 1 }) === null, true);
+    assert.equal(delivery.status, 'skipped');
+    assert.equal(delivery.inviteCodeEncrypted, '');
+    assert.equal(campaign.status, 'completed');
+  });
+}
+
 test('management credentials stop authorizing participant operations after expiry', () => {
   const store = openStore();
   const { signup } = confirmedSignup(store);
@@ -247,6 +311,20 @@ test('management credentials stop authorizing participant operations after expir
   assert.equal(neutralUnsubscribe.ok, true);
   assert.equal(neutralUnsubscribe.signup, undefined);
   assert.equal(signup.consentStatus, 'confirmed');
+});
+
+test('tester exports require live consent at the time of export', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const at = signup.consentRefreshedAt + 730 * 86400000;
+  const list = now => earlyAccessCsv(store, { format: 'google-play' }, { env, now });
+  assert.ok(list(at - 1));
+  assert.equal(list(at), '');
+  signup.testerStage = 'declined';
+  assert.equal(list(at - 1), '');
+  signup.testerStage = 'waitlisted';
+  signup.needsReconfirmation = true;
+  assert.equal(list(at - 1), '');
 });
 
 test('a confirmed resubmission cannot revive an expired management credential', () => {
@@ -330,7 +408,7 @@ test('controlled campaigns segment recipients, queue once, render unsubscribe he
 test('exports neutralize spreadsheet formulas and retention erases or removes expired records', () => {
   const store = openStore();
   const { signup } = confirmedSignup(store, 1_000_000, signupBody({ firstName: '=HYPERLINK("bad")' }));
-  const csv = earlyAccessCsv(store, {}, { env });
+  const csv = earlyAccessCsv(store, {}, { env, now: 1_050_000 });
   assert.match(csv, /"'=HYPERLINK/);
 
   const contact = decryptEarlyAccessContact(signup.contactEncrypted, env);
@@ -350,14 +428,118 @@ test('exports neutralize spreadsheet formulas and retention erases or removes ex
   applyEarlyAccessRetention(store, { now: pending.signup.confirmationExpiresAt + (31 * 24 * 60 * 60 * 1000) });
   assert.equal(store.signups.some(item => item.signupId === pending.signup.signupId), false);
 
+});
+
+test('queued confirmations stop on replacement, expiry, unsubscribe or removal; duplicate opt-outs do not add journal events', () => {
+  const store = openStore();
+  const first = submitEarlyAccessSignup(store, signupBody(), { env, now: 1000000 });
+  const next = submitEarlyAccessSignup(store, signupBody(), { env, now: 2000000 });
+  const events = [];
+  const options = { env, now: 2000001, onWithdrawal: (...args) => events.push(args) };
+  assert.equal(canSendEarlyAccessConfirmation(store, first, options), false);
+  assert.equal(canSendEarlyAccessConfirmation(store, next, options), true);
+  assert.equal(canSendEarlyAccessConfirmation(store, next, { env, now: next.signup.confirmationExpiresAt }), false);
+  assert.equal(canSendEarlyAccessConfirmation(openStore(), next, options), false);
+  const token = decryptEarlyAccessContact(next.signup.contactEncrypted, env).manageToken;
+  unsubscribeEarlyAccess(store, token, options);
+  assert.equal(canSendEarlyAccessConfirmation(store, next, options), false);
+  unsubscribeEarlyAccess(store, token, options);
+  updateEarlyAccessSignup(store, next.signup.signupId, { unsubscribe: true }, null, options);
+  assert.deepEqual(events, [[next.signup.signupId, options.now]]);
+});
+
+test('a last-day request cannot outlive the earlier deadline even before the daily scan', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const at = 2_000_000;
+  const cutoff = at + 30 * 86400000;
+  updateEarlyAccessSignup(store, signup.signupId, { unsubscribe: true }, null, { env, now: at });
+  const message = submitEarlyAccessSignup(store, signupBody(), { env, now: cutoff - 86400000 });
+  assert.equal(message.signup.confirmationExpiresAt, cutoff);
+  const email = earlyAccessConfirmationEmail({ ...message, baseUrl: 'https://example.com', expiresAt: cutoff });
+  for (const body of [email.text, email.html]) {
+    assert.ok(body.includes(new Date(cutoff).toUTCString()));
+    assert.doesNotMatch(body, /48 hours/);
+  }
+  assert.equal(canSendEarlyAccessConfirmation(store, message, { env, now: cutoff - 1 }), true);
+  // Even an outstanding old link issued without a capped expiry must stop here.
+  signup.confirmationExpiresAt = cutoff + 86400000;
+  assert.equal(canSendEarlyAccessConfirmation(store, message, { env, now: cutoff }), false);
+  assert.ok(confirmEarlyAccessSignup(store, message.confirmationToken, { env, now: cutoff }).error);
+});
+
+test('an unfinished rejoin cannot remove suppression or move the original withdrawal date', () => {
+  const day = 86400000;
   const abandonedStore = openStore();
   const { signup: previous } = confirmedSignup(abandonedStore, 10_000_000, signupBody({ email: 'resubscribe@example.com' }));
   const previousToken = decryptEarlyAccessContact(previous.contactEncrypted, env).manageToken;
   unsubscribeEarlyAccess(abandonedStore, previousToken, { env, now: 11_000_000 });
   const abandoned = submitEarlyAccessSignup(abandonedStore, signupBody({ email: 'resubscribe@example.com' }), { env, now: 12_000_000 });
-  applyEarlyAccessRetention(abandonedStore, { env, now: abandoned.signup.confirmationExpiresAt + (31 * 24 * 60 * 60 * 1000) });
-  assert.equal(abandonedStore.signups.length, 0);
+  const at = 11_000_000;
+  const result = applyEarlyAccessRetention(abandonedStore, { env, now: at + 30 * day });
+  assert.deepEqual(result.erasedSignupIds, [previous.signupId]);
+  assert.equal(abandoned.signup.contactEncrypted, '');
+  assert.equal(abandoned.signup.unsubscribedAt, at);
+  assert.ok(confirmEarlyAccessSignup(abandonedStore, abandoned.confirmationToken, { env, now: at + 30 * day }).error);
+  const retry = submitEarlyAccessSignup(abandonedStore, signupBody({ email: 'resubscribe@example.com' }), { env, now: at + 40 * day });
+  assert.equal(applyEarlyAccessRetention(abandonedStore, { env, now: at + 41 * day }).changed, false);
+  assert.equal(applyEarlyAccessRetention(abandonedStore, { env, now: retry.signup.confirmationExpiresAt + 1 }).erased, 1);
+  assert.equal(applyEarlyAccessRetention(abandonedStore, { env, now: at + 729 * day }).changed, false);
+  assert.equal(abandonedStore.signups.length, 1);
+  assert.deepEqual(applyEarlyAccessRetention(abandonedStore, { env, now: at + 730 * day }).removedSignupIds, [previous.signupId]);
 });
+
+test('rejoining after cleanup accepts fresh details and a fresh confirmation only', () => {
+  const store = openStore();
+  const { signup } = confirmedSignup(store);
+  const at = 2_000_000;
+  const prior = decryptEarlyAccessContact(signup.contactEncrypted, env);
+  updateEarlyAccessSignup(store, signup.signupId, { testerStage: 'selected' }, null, { env, now: at - 2 });
+  completeEarlyAccessOnboarding(store, prior.manageToken, { acknowledged: true, deviceModel: 'old', platformEmail: 'old@example.com' }, { env, now: at - 1 });
+  unsubscribeEarlyAccess(store, prior.manageToken, { env, now: at });
+  const cutoff = at + 30 * 86400000;
+  const first = submitEarlyAccessSignup(store, signupBody(), { env, now: at + 86400000 });
+  assert.equal(decryptEarlyAccessContact(first.signup.contactEncrypted, env).platformEmail, '');
+  assert.equal(first.signup.onboarding, null);
+  applyEarlyAccessRetention(store, { env, now: cutoff });
+  const next = submitEarlyAccessSignup(store, signupBody({ firstName: 'New' }), { env, now: cutoff + 1 });
+  applyEarlyAccessRetention(store, { env, now: cutoff + 2 });
+  assert.equal(confirmEarlyAccessSignup(store, next.confirmationToken, { env, now: cutoff + 3 }).ok, true);
+  assert.equal(signup.unsubscribedAt, null);
+  assert.equal(decryptEarlyAccessContact(signup.contactEncrypted, env).firstName, 'New');
+  assert.equal(signup.testerStage, 'waitlisted');
+});
+
+for (const action of ['withdraw', 'cancel']) {
+  test('late SMTP failure after ' + action + ' discards the payload instead of retrying', () => {
+    const { store, campaign, delivery, signup } = queuedSelection();
+    delivery.inviteCodeEncrypted = 'must-remove';
+    claimEarlyAccessDelivery(store, { now: 2_002_000 });
+    if (action === 'cancel') cancelEarlyAccessCampaign(store, campaign.campaignId, { now: 2_002_001 });
+    else updateEarlyAccessSignup(store, signup.signupId, { unsubscribe: true }, null, { env, now: 2_002_001 });
+    failEarlyAccessDelivery(store, delivery.deliveryId, new Error('late'), { now: 2_002_002 });
+    assert.equal(delivery.status, 'skipped');
+    assert.equal(delivery.inviteCodeEncrypted, '');
+    assert.equal(campaign.status, action === 'cancel' ? 'cancelled' : 'completed');
+    const retried = retryEarlyAccessCampaignFailures(store, campaign.campaignId, { now: 2_002_003 });
+    if (action === 'cancel') assert.match(retried.error, /Cancelled/);
+    else assert.equal(retried.count, 0);
+  });
+}
+
+for (const expired of [true, false]) {
+  test('a manual retry rechecks consent; expired=' + expired, () => {
+    const { store, campaign, delivery, signup } = queuedSelection();
+    claimEarlyAccessDelivery(store, { now: 2_002_000 });
+    failEarlyAccessDelivery(store, delivery.deliveryId, new Error('fixture'), { now: 2_002_001, permanent: true });
+    assert.equal(campaign.status, 'completed');
+    const now = expired ? signup.consentRefreshedAt + 730 * 86400000 : 2_002_002;
+    const result = retryEarlyAccessCampaignFailures(store, campaign.campaignId, { now });
+    assert.equal(result.count, expired ? 0 : 1);
+    assert.equal(delivery.status, expired ? 'skipped' : 'queued');
+    assert.equal(!!claimEarlyAccessDelivery(store, { now }), !expired);
+  });
+}
 
 test('delivery errors redact addresses and bearer values before persistence', () => {
   const store = openStore();
@@ -393,6 +575,11 @@ test('retention requests renewed consent after 24 months and erases PII when it 
   const { signup: expired } = confirmedSignup(expiredStore, 1_000_000, signupBody({ email: 'expire@example.com' }));
   const requestAt = expired.consentRefreshedAt + (730 * day) + 1;
   applyEarlyAccessRetention(expiredStore, { env, now: requestAt });
+  const retry = submitEarlyAccessSignup(expiredStore, signupBody({ email: 'expire@example.com' }), { env, now: requestAt + 29 * day });
+  assert.equal(retry.signup.needsReconfirmation, true);
+  assert.equal(retry.signup.reconfirmationRequestedAt, requestAt);
+  assert.equal(retry.signup.confirmationExpiresAt, requestAt + 30 * day);
+  assert.ok(confirmEarlyAccessSignup(expiredStore, retry.confirmationToken, { env, now: requestAt + 30 * day }).error);
   const erased = applyEarlyAccessRetention(expiredStore, { env, now: requestAt + (31 * day) });
   assert.equal(erased.erased, 1);
   assert.equal(expired.consentStatus, 'unsubscribed');

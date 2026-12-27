@@ -18,6 +18,7 @@ function readHolds(raw, at) {
   const held = new Set();
   for (const row of rows) {
     if (!classes.has(row?.type) || ![row.id, row.purpose, row.custodian].every(v => typeof v === 'string' && v.trim())
+      || row.id !== row.id.trim()
       || !valid(row.expiresAt) || !valid(row.reviewAt) || row.reviewAt > at + 90 * DAY || row.reviewAt > row.expiresAt) {
       throw new Error('Invalid retention hold');
     }
@@ -29,18 +30,31 @@ function readHolds(raw, at) {
   return held;
 }
 
+// A broken hold list is not an empty list. Do not even estimate counts
+// against a partial set; the exclusion rules cannot be evaluated safely.
+export function retentionHolds(raw, at) {
+  try { return readHolds(raw, at); }
+  catch { return null; }
+}
+
+export function unavailableHoldsReport() {
+  return { mode: 'blocked', eligible: null, changes: {}, review: { holdConfiguration: 1 }, holds: null };
+}
+
 // This release has no disposal path, even if an enforcement flag is set.
 export function retentionReport(state, at, env = process.env) {
   if (!valid(at)) throw new Error('Invalid retention clock');
-  let mode = env.PRIVACY_RETENTION_MODE ?? 'report';
-  let holds;
-  try {
-    holds = readHolds(env.PRIVACY_RETENTION_HOLDS, at);
-    if (mode !== 'report') mode = 'blocked';
-  } catch {
-    mode = 'blocked';
-    holds = new Set();
+  const holds = retentionHolds(env.PRIVACY_RETENTION_HOLDS, at);
+  if (!holds) {
+    const blocked = unavailableHoldsReport();
+    // The independent baseline check is still meaningful without due counts.
+    if (state.auditJournal) {
+      blocked.legacyAudit = reviewLegacyAudit(state.admin.adminAudit || [], state.admin.auditAnchor, state.auditJournal);
+      if (!['Baseline recorded', 'Baseline matched'].includes(blocked.legacyAudit.status)) blocked.review.auditChain = 1;
+    }
+    return blocked;
   }
+  const mode = (env.PRIVACY_RETENTION_MODE ?? 'report') === 'report' ? 'report' : 'blocked';
   const counts = {};
   const count = name => { counts[name] = (counts[name] || 0) + 1; };
   const changes = {};

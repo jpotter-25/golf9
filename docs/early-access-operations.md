@@ -132,7 +132,13 @@ Support staff may view masked participant records and help with stages or consen
 
 ## Privacy, exports, and retention
 
-Email addresses, optional first names, platform-account email addresses, device details, and early-access feedback payloads are encrypted before PostgreSQL persistence. Case-insensitive duplicate detection uses a keyed value instead of searchable plaintext. Confirmation tokens are random, purpose-keyed, expire after 48 hours, and are single-use. Management tokens are purpose-keyed, expire after 90 days, and rotate during re-consent and access delivery. Email unsubscribe links use separate action-scoped signed tokens rather than the broader management credential.
+Email addresses, optional first names, platform-account email addresses, device details, and early-access feedback payloads are encrypted before PostgreSQL persistence. Case-insensitive duplicate detection uses a keyed value instead of searchable plaintext. Confirmation tokens are random, purpose-keyed, expire after at most 48 hours, and are single-use. Management tokens are purpose-keyed, expire after 90 days, and rotate during re-consent and access delivery. Email unsubscribe links use separate action-scoped signed tokens rather than the broader management credential.
+
+Local Phase 1 candidate · 27 December 2026 · not a production change:
+
+- Staff can withdraw consent by signup ID with the existing write permission and audit reason, independent of the personal preferences link. Erased records are read-only. A repeated withdrawal does not reset the retention clock. A new opt-in requires fresh confirmation.
+- An earlier cleanup deadline takes precedence over the 48 hours, including retries for unconfirmed renewal. An overdue record waits for cleanup before a fresh rejoin. A request after cleanup must use new details; an expired request returns to suppression, measured from the original withdrawal. Do not manually re-add old platform emails or device details.
+- Participant exports, campaign selection and delivery require current consent. A queued wave does not transfer to a later confirmation. Already submitted messages cannot be recalled. Recheck counts before any real operation; testing here uses only synthetic contacts and no external mail.
 
 Treat every participant export as sensitive personal information:
 
@@ -144,11 +150,19 @@ Treat every participant export as sensitive personal information:
 
 Default retention rules are:
 
-- Unconfirmed records: purge 30 days after the verification token expires.
-- Active consent: request reconfirmation after 24 months and erase personal information if it is not reconfirmed.
-- Unsubscribed records: erase personal information within 30 days, retaining only a keyed suppression value and minimal consent audit for 24 months.
+- New unconfirmed records: eligible for removal 30 days after the link expires. Expired edits are discarded on this timetable without removing the existing confirmed contact.
+- Active consent: pause campaigns and request reconfirmation after 730 days. Contact data and linked feedback become due 30 days after the request if not renewed.
+- Withdrawn records: remove contact data and linked feedback during cleanup after 30 days. A limited suppression and consent record is due for removal 730 days after withdrawal unless the person rejoins. These are daily scan thresholds; service interruptions can delay cleanup.
 
 Administrative sends, exports, stage changes, consent assistance, and erasure actions are recorded in the audit log.
+
+## Reading retention health
+
+The local candidate separates **Privacy & Retention** from **Notifications & Support**. On server #16 the retention summary is still on the latter card. Use a freshly authenticated response: the health refresh is read-only and never forces a scan or releases a hold.
+
+- A completed job can still have a backup hold. Compare the scan time and the next scheduled time (or retry) with the journal probe time. A passed probe is a storage check, not evidence that a backup was restored or expired.
+- **Report** counts rows and fields eligible at the last scan, not people or completed removals. Extended disposal remains disabled; existing early-access expiry is separate. Invalid, ambiguous or overdue hold rules block the report. Missing counts do not mean zero.
+- **Backup hold** means that no safe expiry boundary has been verified. Preserve the journal and reconcile manual, scheduled and retired recovery points. For an overdue probe or **Review required**, also check journal storage and pending writes. A healthy notification card cannot clear a retention warning.
 
 ## Railway production configuration
 

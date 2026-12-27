@@ -250,6 +250,8 @@ import {
 import {
   adminEarlyAccessCampaigns,
   adminEarlyAccessSignups,
+  canDeliverEarlyAccess,
+  currentQueueRecipient,
   cancelEarlyAccessCampaign,
   claimEarlyAccessDelivery,
   completeEarlyAccessDelivery,
@@ -274,7 +276,9 @@ import {
   renderEarlyAccessCampaignEmail,
   retryEarlyAccessCampaignFailures,
   scheduleEarlyAccessCampaign,
+  skipEarlyAccessDelivery,
   submitEarlyAccessSignup,
+  canSendEarlyAccessConfirmation,
   unsubscribeEarlyAccess,
   updateEarlyAccessCampaign,
   updateEarlyAccessConfig,
@@ -282,6 +286,7 @@ import {
   validateEarlyAccessFeedback,
 } from './earlyAccess.js';
 import { createRetentionJob } from './retentionJob.js';
+import { retentionHealth } from './retentionHealth.js';
 import { expireRoomChat } from './privacyRetention.js';
 import { retentionReport } from './retentionReport.js';
 import { createWithdrawalJournal, mountedJournal } from './withdrawalJournal.js';
@@ -1363,7 +1368,9 @@ function earlyAccessHoneypotFilled(body = {}) {
 }
 
 async function sendEarlyAccessConfirmation(result) {
+  if (!canSendEarlyAccessConfirmation(earlyAccessStore, result, { env: process.env })) return;
   const message = earlyAccessConfirmationEmail({
+    expiresAt: result.signup.confirmationExpiresAt,
     email: result.email,
     firstName: result.firstName,
     confirmationToken: result.confirmationToken,
@@ -1376,17 +1383,6 @@ async function sendEarlyAccessConfirmation(result) {
   });
 }
 
-function mergeEarlyAccessRecord(collection, record, key) {
-  if (!record?.[key]) return null;
-  const existing = collection.find(item => item[key] === record[key]);
-  if (existing) {
-    if (Number(existing.updatedAt || 0) > Number(record.updatedAt || 0)) return existing;
-    return Object.assign(existing, record);
-  }
-  collection.push(record);
-  return record;
-}
-
 async function processEarlyAccessEmailQueue() {
   if (earlyAccessDeliveryRunning || !storeReady || !earlyAccessCampaignEmailStatus().enabled) return;
   const minimumInterval = Math.ceil(60_000 / EARLY_ACCESS_EMAILS_PER_MINUTE);
@@ -1397,17 +1393,31 @@ async function processEarlyAccessEmailQueue() {
     if (postgresStore) {
       const databaseClaim = await postgresStore.claimEarlyAccessDelivery();
       if (!databaseClaim) return;
-      const delivery = mergeEarlyAccessRecord(earlyAccessStore.deliveries, databaseClaim.delivery, 'deliveryId');
-      const campaign = mergeEarlyAccessRecord(earlyAccessStore.campaigns, databaseClaim.campaign, 'campaignId');
-      const signup = mergeEarlyAccessRecord(earlyAccessStore.signups, databaseClaim.signup, 'signupId');
-      normalizeEarlyAccessStore(earlyAccessStore);
-      if (!delivery) return;
-      if (!campaign || !signup || campaign.status === 'cancelled' || signup.consentStatus !== 'confirmed') {
-        delivery.status = 'skipped';
-        delivery.leaseExpiresAt = null;
-        delivery.lastError = !campaign ? 'Campaign missing.' : !signup ? 'Signup missing.' : campaign.status === 'cancelled' ? 'Campaign cancelled.' : 'Recipient is not subscribed.';
-        delivery.updatedAt = Date.now();
-        await postgresStore.saveEarlyAccessQueueContext({ delivery, campaign, signup });
+      const lease = databaseClaim.delivery;
+      if (!lease?.deliveryId) return;
+      const delivery = earlyAccessStore.deliveries.find(row => row.deliveryId === lease.deliveryId);
+      if (!delivery || delivery.signupId !== lease.signupId || delivery.campaignId !== lease.campaignId) {
+        // Retire the orphaned lease without adding it to the live queue.
+        skipEarlyAccessDelivery(earlyAccessStore, null, lease);
+        await postgresStore.saveEarlyAccessQueueContext({ delivery: lease });
+        return;
+      }
+      if (['sent', 'skipped', 'failed'].includes(delivery.status) || delivery.updatedAt > lease.updatedAt) {
+        // A pending save can already hold a terminal decision. Keep it even
+        // when the DB lease and the live decision have the same timestamp.
+        await postgresStore.saveEarlyAccessQueueContext({
+          delivery: { ...delivery, updatedAt: Math.max(delivery.updatedAt, lease.updatedAt) },
+        });
+        return;
+      }
+      Object.assign(delivery, { status: lease.status, leaseExpiresAt: lease.leaseExpiresAt,
+        attempts: lease.attempts, updatedAt: lease.updatedAt });
+      const campaign = earlyAccessStore.campaigns.find(row => row.campaignId === delivery.campaignId);
+      const signup = currentQueueRecipient(earlyAccessStore, campaign, delivery, databaseClaim.signup);
+      if (!signup || !canDeliverEarlyAccess(databaseClaim.campaign, databaseClaim.signup, delivery)
+          || databaseClaim.campaign.type !== campaign.type || databaseClaim.campaign.targetPlatform !== campaign.targetPlatform) {
+        skipEarlyAccessDelivery(earlyAccessStore, campaign, delivery);
+        await postgresStore.saveEarlyAccessQueueContext({ delivery, campaign });
         return;
       }
       campaign.status = 'sending';
@@ -1419,19 +1429,22 @@ async function processEarlyAccessEmailQueue() {
       saveStore();
     }
     lastEarlyAccessDeliveryAt = Date.now();
+    let advancedSignup;
     try {
       if (postgresStore) {
         const currentSignup = await postgresStore.getEarlyAccessSignup(claimed.signup.signupId);
-        if (!currentSignup || currentSignup.consentStatus !== 'confirmed' || currentSignup.erasedAt) {
-          claimed.delivery.status = 'skipped';
-          claimed.delivery.leaseExpiresAt = null;
-          claimed.delivery.lastError = 'Recipient is not subscribed.';
-          claimed.delivery.updatedAt = Date.now();
-          claimed.signup = currentSignup || claimed.signup;
-          await postgresStore.saveEarlyAccessQueueContext(claimed);
+        // Recheck both copies after awaiting SQL. An opt-out may already be
+        // in memory while its durable write waits for the same connection.
+        const { campaign, delivery } = claimed;
+        if (currentQueueRecipient(earlyAccessStore, campaign, delivery, currentSignup) !== claimed.signup) {
+          if (['sent', 'skipped', 'failed'].includes(delivery.status)) {
+            await postgresStore.saveEarlyAccessQueueContext({ delivery });
+            return;
+          }
+          skipEarlyAccessDelivery(earlyAccessStore, campaign, delivery);
+          await postgresStore.saveEarlyAccessQueueContext({ campaign, delivery });
           return;
         }
-        claimed.signup = mergeEarlyAccessRecord(earlyAccessStore.signups, currentSignup, 'signupId');
       }
       const message = renderEarlyAccessCampaignEmail(claimed.campaign, claimed.signup, claimed.delivery, {
         env: process.env,
@@ -1448,14 +1461,16 @@ async function processEarlyAccessEmailQueue() {
       if (!Array.isArray(smtpResult?.accepted) || smtpResult.accepted.length === 0) {
         throw new Error('SMTP did not accept the recipient address.');
       }
-      completeEarlyAccessDelivery(earlyAccessStore, claimed.delivery.deliveryId);
+      advancedSignup = completeEarlyAccessDelivery(earlyAccessStore, claimed.delivery.deliveryId).signup;
     } catch (error) {
       const responseCode = Number(error?.responseCode || 0);
       failEarlyAccessDelivery(earlyAccessStore, claimed.delivery.deliveryId, error, { permanent: responseCode >= 500 && responseCode < 600 });
       console.error('Early-access email delivery failed:', redactEarlyAccessError(error?.message || error));
     }
-    if (postgresStore) await postgresStore.saveEarlyAccessQueueContext(claimed);
-    else saveStore();
+    if (postgresStore) {
+      const { campaign, delivery } = claimed;
+      await postgresStore.saveEarlyAccessQueueContext({ campaign, delivery, signup: advancedSignup });
+    } else saveStore();
   } catch (error) {
     console.error('Early-access queue processing failed:', redactEarlyAccessError(error?.message || error));
   } finally {
@@ -5298,24 +5313,15 @@ async function adminHealthReport({ force = false } = {}) {
   const agedTickets = openTickets.filter(ticket => checkedAt - Number(ticket.createdAt || checkedAt) > 7 * 24 * 60 * 60 * 1000).length;
   const notificationEnabled = notificationConfig().enabled;
   const delivery = pushReceipts.health();
-  const retention = retentionJob.status();
-  const legacyCases = adminStore.supportTickets.filter(ticket =>
-    !ticket.accountErased && String(ticket.userId || '').startsWith('deleted:')).length;
-  const auditWarning = !!retention.privacy?.review?.auditChain;
-  const blocked = retention.privacy?.mode === 'blocked' || ['Review required', 'Backup hold'].includes(withdrawalJournal.status())
-    || (IS_PRODUCTION && withdrawalJournal.status() === 'Not configured');
-  const operationsStatus = agedTickets > 0 || delivery.warning || retention.retry || blocked || auditWarning ? 'warning' : 'healthy';
+  const operationWarnings = [
+    delivery.warning && `Push delivery warning in the last hour: ${delivery.warning}.`,
+    agedTickets > 0 && `${agedTickets.toLocaleString()} support ticket(s) have been open for more than seven days.`,
+  ].filter(Boolean);
   checks.push({
     id: 'notifications-support',
     title: 'Notifications & Support',
-    status: operationsStatus,
-    summary: auditWarning ? 'Audit history needs review. Historical cleanup remains blocked.'
-      : retention.retry ? 'Cleanup could not be confirmed. Retry pending.' : blocked
-      ? 'Extended cleanup paused: check journal storage, backup coverage and retention holds.' : delivery.warning
-      ? `Push delivery warning in the last hour: ${delivery.warning}.`
-      : agedTickets > 0
-        ? `${agedTickets.toLocaleString()} support ticket(s) have been open for more than seven days.`
-        : 'Notification configuration and the support queue have no active warnings.',
+    status: operationWarnings.length ? 'warning' : 'healthy',
+    summary: operationWarnings.join(' ') || 'Notification configuration and the support queue have no active warnings.',
     checkedAt,
     metrics: [
       healthMetric('Push', PUSH_TEST_MODE ? 'Test mode' : notificationEnabled ? 'Enabled' : 'Disabled'),
@@ -5326,33 +5332,21 @@ async function adminHealthReport({ force = false } = {}) {
       healthMetric('Provider accepted', delivery.accepted),
       healthMetric('Rejected', delivery.rejected),
       healthMetric('Unregistered devices', delivery.unregistered),
-      healthMetric('Retention', retention.retry ? 'Retry pending' : retention.running ? 'Running' : retention.lastCompletedAt ? 'Complete' : 'Pending'),
-      healthMetric('Last retention check (UTC)', retention.lastCompletedAt ? new Date(retention.lastCompletedAt).toISOString() : 'Pending'),
-      healthMetric('Legacy deleted cases for review', legacyCases),
-      healthMetric('Extended retention', retention.privacy?.mode || 'Pending'),
-      healthMetric('Withdrawal journal', withdrawalJournal.status()),
-      ...(retention.privacy?.legacyAudit ? [
-        healthMetric('Preserved audit history', retention.privacy.legacyAudit.status),
-        healthMetric('Legacy branches (retained)', retention.privacy.legacyAudit.branches),
-      ] : []),
-      healthMetric('Eligible at last scan', retention.privacy?.eligible ?? 'Pending'),
-      healthMetric('Active retention holds', retention.privacy?.holds ?? 'Pending'),
-      ...Object.entries(retention.privacy?.changes || {}).map(([key, n]) => healthMetric('Due: ' + key, n)),
-      ...Object.entries(retention.privacy?.review || {}).map(([key, n]) => healthMetric('Review: ' + key, n)),
     ],
     details: [
       PUSH_TEST_MODE ? 'Push messages are being captured by the test outbox.' : EXPO_ACCESS_TOKEN ? 'Expo enhanced push security is configured.' : 'Expo push delivery is using the standard endpoint without enhanced access-token enforcement.',
-      ...(withdrawalJournal.status() === 'Backup hold' ? ['Backup hold: journal expiry and extended cleanup are disabled.'] : []),
       'Receipt counts are since server startup. Checks begin after 15 minutes. Provider acceptance does not prove the phone displayed a notification.',
       'Support requester details remain protected by admin permissions and are not included here.',
-      'Retention status is since startup. Legacy counts exclude newly scrubbed cases; this check does not change old records.',
     ],
     guidance: [
       ...(delivery.warning ? ['Check Expo push status and verify the Android FCM and iOS APNs credentials for this project.'] : []),
       ...(agedTickets ? ['Open Support to triage the oldest tickets.'] : []),
-      ...(retention.retry ? ['Check database saves. Early-access campaign processing pauses until the cleanup succeeds.'] : []),
     ],
   });
+
+  const legacyCases = adminStore.supportTickets.filter(ticket =>
+    !ticket.accountErased && String(ticket.userId || '').startsWith('deleted:')).length;
+  checks.push(retentionHealth(retentionJob.status(), withdrawalJournal, legacyCases, checkedAt, IS_PRODUCTION));
 
   const publicHttps = PUBLIC_API_URL.startsWith('https://');
   const adminHttps = ADMIN_PUBLIC_URL.startsWith('https://');
@@ -6926,6 +6920,7 @@ app.patch('/admin/api/early-access/signups/:signupId', requireAdmin(adminStore, 
   if (!reason) return res.status(400).json({ error: 'Audit reason is required.' });
   const result = updateEarlyAccessSignup(earlyAccessStore, req.params.signupId, req.body || {}, req.admin.admin, {
     env: process.env,
+    onWithdrawal: (id, at) => withdrawalJournal.record('withdrawal', id, at),
     includePii: adminHasPermission(req.admin.admin, 'earlyAccess:piiRead'),
   });
   if (result.error) return res.status(400).json({ error: result.error });
@@ -7073,7 +7068,7 @@ app.post('/admin/api/early-access/campaigns/:campaignId/retry-failed', requireAd
   const reason = cleanAdminReason(req.body?.reason);
   if (!reason) return res.status(400).json({ error: 'Audit reason is required.' });
   const result = retryEarlyAccessCampaignFailures(earlyAccessStore, req.params.campaignId);
-  if (result.error) return res.status(404).json({ error: result.error });
+  if (result.error) return res.status(result.status || 404).json({ error: result.error });
   writeAudit(adminStore, req, req.admin.admin, 'admin.early_access.campaign.retry_failed', { campaignId: req.params.campaignId }, { reason, count: result.count });
   saveStore();
   return res.json(result);
@@ -7208,8 +7203,10 @@ app.get('/early-access/unsubscribe', (req, res) => {
 });
 
 app.post('/early-access/unsubscribe', earlyAccessRateLimit, async (req, res) => {
-  const result = unsubscribeEarlyAccess(earlyAccessStore, req.body?.token || req.query.token, { env: process.env });
-  if (result.signup) withdrawalJournal.record('withdrawal', result.signup.signupId, result.signup.unsubscribedAt);
+  const result = unsubscribeEarlyAccess(earlyAccessStore, req.body?.token || req.query.token, {
+    env: process.env,
+    onWithdrawal: (id, at) => withdrawalJournal.record('withdrawal', id, at),
+  });
   if (result.signup) writeAudit(adminStore, req, null, 'early_access.consent.unsubscribed', { signupId: result.signup.signupId });
   saveStore();
   if (postgresStore && result.signup) await postgresStore.saveEarlyAccessSignup(result.signup);

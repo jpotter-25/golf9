@@ -82,6 +82,9 @@ export async function startBridge(t) {
   });
   listener.listen(39861, '127.0.0.1');
   await once(listener, 'listening');
-  t.after(() => new Promise(resolve => listener.close(resolve)));
+  t.after(() => new Promise(resolve => {
+    listener.close(resolve);
+    listener.closeAllConnections();
+  }));
   return { passed, listener };
 }

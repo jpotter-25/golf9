@@ -24,6 +24,7 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
   const floor = env.PRIVACY_BACKUP_FLOOR_UTC;
   let failed = false;
   let verified = false;
+  let lastVerifiedAt = null;
   let bounded = false;
   let continuity = 'unverified';
   let canInitialize = !prepare;
@@ -110,6 +111,7 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
       bounded = Number.isSafeInteger(days) && days >= 35 && Number.isSafeInteger(first)
         && first > 0 && first <= at && dayOf(first) === floor;
       verified = true;
+      lastVerifiedAt = at;
       if (!bounded || env.PRIVACY_RETENTION_MODE !== 'enforce' || env.PRIVACY_JOURNAL_PRUNE !== '1') return;
       const cutoff = dayOf(Math.min(first, at - days * DAY) - 7 * DAY);
       for (const { file, day } of files()) {
@@ -159,7 +161,7 @@ export function createWithdrawalJournal(env = process.env, prepare = null) {
         || fs.readFileSync(file, 'utf8') !== digest) throw new Error('Legacy audit mismatch');
     return initialize ? 'Baseline recorded' : 'Baseline matched';
   }
-  return { record, maintain, status, read, verifyLegacyAudit, continuity: () => continuity };
+  return { record, maintain, status, read, verifyLegacyAudit, continuity: () => continuity, lastVerifiedAt: () => lastVerifiedAt };
 }
 
 // Only bootstrap on a real Railway volume, never in an image layer. A prior

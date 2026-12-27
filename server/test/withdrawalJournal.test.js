@@ -74,9 +74,11 @@ test('unbounded snapshots, report mode and missing approval retain the journal a
   const later = Date.UTC(2027, 11, 24);
   const writer = createWithdrawalJournal(env);
   assert.equal(writer.status(), 'Pending');
+  assert.equal(writer.lastVerifiedAt(), null);
   writer.record('player', 'player-one', at);
   writer.maintain(at);
   assert.equal(writer.status(), 'Backup hold');
+  assert.equal(writer.lastVerifiedAt(), at);
   const settings = { ...env, PRIVACY_RETENTION_MODE: 'enforce', PRIVACY_JOURNAL_PRUNE: '1' };
   for (const [floor, mode, prune, expected] of [
     [undefined, 'enforce', '1', 'Backup hold'],
@@ -99,6 +101,10 @@ test('unbounded snapshots, report mode and missing approval retain the journal a
   const corrupt = createWithdrawalJournal({ ...settings, PRIVACY_BACKUP_FLOOR_UTC: '2027-11-01' });
   corrupt.maintain(later);
   assert.equal(corrupt.status(), 'Review required');
+  assert.equal(corrupt.lastVerifiedAt(), null);
+  writer.maintain(later);
+  assert.equal(writer.status(), 'Review required');
+  assert.equal(writer.lastVerifiedAt(), at);
   assert.ok(readdirSync(dir).includes('withdrawals-2026-12-24.jsonl'));
 });
 
