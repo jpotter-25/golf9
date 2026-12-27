@@ -271,6 +271,7 @@ import {
   normalizeEarlyAccessStore,
   previewEarlyAccessCampaign,
   previewEarlyAccessCampaignEmail,
+  PRIVACY_NOTICE_REVISION,
   publicEarlyAccessConfig,
   redactEarlyAccessError,
   renderEarlyAccessCampaignEmail,
@@ -4552,6 +4553,8 @@ function recordCompletedGame(room) {
 
 const LEGAL_CONTACT_EMAIL = process.env.LEGAL_CONTACT_EMAIL || 'support@potterwell.com';
 const LEGAL_EFFECTIVE_DATE = 'August 18, 2026';
+const PRIVACY_UPDATED = new Date(PRIVACY_NOTICE_REVISION + 'T00:00:00Z')
+  .toLocaleDateString('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' });
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -4639,7 +4642,7 @@ function legalPage(title, sections, canonicalPath) {
       <header>
         <div class="eyebrow">Nine Below by Potterwell</div>
         <h1>${escapeHtml(title)}</h1>
-        <p class="muted">Effective date: ${LEGAL_EFFECTIVE_DATE}${canonicalPath === '/privacy' ? ' · Last updated: December 25, 2026' : ''}</p>
+        <p class="muted">Effective date: ${LEGAL_EFFECTIVE_DATE}${canonicalPath === '/privacy' ? ' · Last updated: ' + PRIVACY_UPDATED : ''}</p>
       </header>
       <div class="panel">
         ${content}

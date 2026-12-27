@@ -242,6 +242,9 @@ test('public policy pages are available for store and social auth review', async
     }
 
     const privacy = await (await fetch(`${baseUrl}/privacy`)).text();
+    const notice = await (await fetch(`${baseUrl}/early-access/config`)).json();
+    assert.match(privacy, /Effective date: August 18, 2026 · Last updated: December 25, 2026/);
+    assert.equal(notice.policyVersion, 'privacy-2026-12-25');
     assert.match(privacy, /Settings &gt; Account and sign-in &gt; Delete My Account/);
     assert.match(privacy, /including people who are not your friends/);
     assert.match(privacy, /up to five recent matches/);

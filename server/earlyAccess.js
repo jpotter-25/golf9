@@ -17,11 +17,14 @@ const PENDING_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const UNSUBSCRIBED_PII_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SUPPRESSION_RETENTION_MS = 730 * 24 * 60 * 60 * 1000;
 const MAX_DELIVERY_ATTEMPTS = 5;
+// The notice revision is distinct from the original effective date and
+// from the unchanged checkbox text. Never relabel historical consent.
+export const PRIVACY_NOTICE_REVISION = '2026-12-25';
 const DEFAULT_CONFIG = {
   enrollmentStatus: 'paused',
   statusMessage: 'Early-access registration will open soon.',
   consentVersion: 'early-access-2026-08-18',
-  policyVersion: 'privacy-2026-08-18',
+  policyVersion: 'privacy-' + PRIVACY_NOTICE_REVISION,
 };
 
 function nowValue(options = {}) {
@@ -63,7 +66,7 @@ function normalizeConfig(value = {}) {
     enrollmentStatus,
     statusMessage: safeEarlyAccessText(value.statusMessage || DEFAULT_CONFIG.statusMessage, 240),
     consentVersion: safeEarlyAccessText(value.consentVersion || DEFAULT_CONFIG.consentVersion, 80),
-    policyVersion: safeEarlyAccessText(value.policyVersion || DEFAULT_CONFIG.policyVersion, 80),
+    policyVersion: DEFAULT_CONFIG.policyVersion,
   };
 }
 
@@ -437,8 +440,12 @@ export function submitEarlyAccessSignup(store, body = {}, options = {}) {
   signup.lastConfirmationSentAt = at;
   signup.confirmationSendHistory.push(at);
   signup.confirmationSendHistory = signup.confirmationSendHistory.slice(-10);
-  signup.consentVersion = store.config.consentVersion;
-  signup.policyVersion = store.config.policyVersion;
+  // Another form submission is not proof that the previous signer agreed
+  // to a revised notice. The pending offer is recorded on its own event.
+  if (!signup.confirmedAt && !signup.consentRefreshedAt) {
+    signup.consentVersion = store.config.consentVersion;
+    signup.policyVersion = store.config.policyVersion;
+  }
   addConsentEvent(signup, 'submitted', at, {
     consentVersion: store.config.consentVersion,
     policyVersion: store.config.policyVersion,
@@ -462,6 +469,15 @@ export function confirmEarlyAccessSignup(store, token, options = {}) {
   }
   const confirmationPurpose = signup.confirmationPurpose;
   const wasUpdate = confirmationPurpose === 'update';
+  // Only the event for the active token may supply new versions. Old
+  // links with no revision on their event keep their original evidence.
+  const offer = signup.consentHistory.at(-1);
+  if (offer && (offer.type === 'submitted' || offer.type === 'reconfirmation_required')
+      && offer.at === signup.lastConfirmationSentAt && signup.lastConfirmationSentAt
+      && typeof offer.consentVersion === 'string' && typeof offer.policyVersion === 'string') {
+    signup.consentVersion = safeEarlyAccessText(offer.consentVersion, 80) || signup.consentVersion;
+    signup.policyVersion = safeEarlyAccessText(offer.policyVersion, 80) || signup.policyVersion;
+  }
   signup.pendingContactEncrypted = '';
   signup.pendingPlatforms = [];
   signup.pendingManageTokenHash = '';
@@ -1262,7 +1278,10 @@ export function applyEarlyAccessRetention(store, options = {}) {
       signup.reconfirmationRequestedAt = at;
       signup.confirmationPurpose = 'reconfirm';
       signup.updatedAt = at;
-      addConsentEvent(signup, 'reconfirmation_required', at);
+      addConsentEvent(signup, 'reconfirmation_required', at, {
+        consentVersion: store.config.consentVersion,
+        policyVersion: store.config.policyVersion,
+      });
       // The privacy deadline still applies even if we cannot contact the tester.
       if (signup.testerStage === 'declined') continue;
       const contact = decryptEarlyAccessContact(signup.contactEncrypted, options.env);
