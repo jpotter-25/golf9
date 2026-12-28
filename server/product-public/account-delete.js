@@ -1,93 +1,113 @@
 (() => {
   const passwordForm = document.querySelector('#password-delete-form');
   const emailForm = document.querySelector('#email-delete-form');
+  const codeForm = document.querySelector('#verification-fields');
   const passwordStatus = document.querySelector('#password-delete-status');
   const emailStatus = document.querySelector('#email-delete-status');
-  const verificationFields = document.querySelector('#verification-fields');
-  const confirmCodeButton = document.querySelector('#confirm-code-button');
   const success = document.querySelector('#deletion-success');
-  let deletionRequestId = '';
+  const requestButton = document.querySelector('#request-code-button');
+  const forms = [passwordForm, emailForm, codeForm];
+  let verification;
+  let pending;
 
-  async function send(path, body) {
-    const response = await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || 'The request could not be completed.');
-    return payload;
+  function clearCode() {
+    verification = undefined;
+    codeForm.reset();
+    codeForm.hidden = true;
+    requestButton.textContent = 'Send verification code';
+    emailStatus.textContent = '';
+  }
+
+  function clearAll() {
+    clearCode();
+    passwordForm.reset();
+    emailForm.reset();
+    passwordStatus.textContent = '';
+  }
+
+  function setBusy(busy) {
+    for (const form of forms) {
+      for (const field of form.elements) field.disabled = busy;
+    }
   }
 
   function showSuccess() {
+    clearAll();
     document.querySelector('.deletion-options').hidden = true;
     document.querySelector('.deletion-warning').hidden = true;
     success.hidden = false;
     success.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  passwordForm?.addEventListener('submit', async event => {
+  async function submit(event) {
     event.preventDefault();
-    const button = passwordForm.querySelector('button[type="submit"]');
-    const values = Object.fromEntries(new FormData(passwordForm).entries());
-    button.disabled = true;
-    button.textContent = 'Deleting...';
-    passwordStatus.textContent = '';
-    try {
-      await send('/account/delete/password', values);
-      passwordForm.reset();
-      showSuccess();
-    } catch (error) {
-      passwordStatus.textContent = error instanceof Error ? error.message : 'Account deletion failed.';
-    } finally {
-      button.disabled = false;
-      button.textContent = 'Permanently delete account';
+    if (pending || !success.hidden) return;
+    const form = event.currentTarget;
+    const requesting = form === emailForm;
+    const status = form === passwordForm ? passwordStatus : emailStatus;
+    if (requesting) clearCode();
+    if (!form.reportValidity()) return;
+    const body = Object.fromEntries(new FormData(form).entries());
+    if (form === codeForm) {
+      const identity = new FormData(emailForm);
+      if (!verification || verification.email !== identity.get('email')
+          || verification.displayName !== identity.get('displayName')) {
+        clearCode();
+        emailStatus.textContent = 'Request a new code for this player.';
+        return;
+      }
+      body.requestId = verification.id;
     }
-  });
-
-  emailForm?.addEventListener('submit', async event => {
-    event.preventDefault();
-    const button = document.querySelector('#request-code-button');
-    const values = Object.fromEntries(new FormData(emailForm).entries());
-    button.disabled = true;
-    button.textContent = 'Sending...';
-    emailStatus.textContent = '';
+    const action = requesting ? 'request' : form === passwordForm ? 'password' : 'confirm';
+    const task = new AbortController();
+    pending = task;
+    setBusy(true);
+    status.textContent = requesting ? 'Sending…' : 'Deleting…';
     try {
-      const payload = await send('/account/delete/request', {
-        displayName: values.displayName,
-        email: values.email,
+      const response = await fetch('/account/delete/' + action, {
+        method: 'POST', redirect: 'error', signal: task.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
       });
-      deletionRequestId = payload.requestId || '';
-      verificationFields.hidden = false;
-      emailForm.querySelector('input[name="code"]').required = true;
-      emailForm.querySelector('input[name="confirmation"]').required = true;
+      const payload = await response.json().catch(() => null);
+      if (pending !== task) return;
+      if (!response.ok || payload?.ok !== true) {
+        status.textContent = !response.ok && typeof payload?.error === 'string'
+          ? payload.error : 'The request could not be confirmed. Please try again or contact Support.';
+        return;
+      }
+      if (!requesting) {
+        showSuccess();
+        return;
+      }
+      if (typeof payload.requestId !== 'string' || !payload.requestId.trim()) {
+        emailStatus.textContent = 'Request a new code or contact Support.';
+        return;
+      }
+      verification = { id: payload.requestId, displayName: body.displayName, email: body.email };
+      codeForm.hidden = false;
+      requestButton.textContent = 'Send another code';
       emailStatus.textContent = payload.message;
-    } catch (error) {
-      emailStatus.textContent = error instanceof Error ? error.message : 'The code could not be sent.';
+    } catch {
+      if (pending === task) status.textContent = 'The request could not be confirmed. Please try again or contact Support.';
     } finally {
-      button.disabled = false;
-      button.textContent = 'Send another code';
+      if (pending === task) {
+        pending = undefined;
+        setBusy(false);
+        if (form === passwordForm) form.elements.password.value = '';
+        if (form === codeForm) form.reset();
+      }
     }
-  });
+  }
 
-  confirmCodeButton?.addEventListener('click', async () => {
-    const values = Object.fromEntries(new FormData(emailForm).entries());
-    confirmCodeButton.disabled = true;
-    confirmCodeButton.textContent = 'Deleting...';
-    emailStatus.textContent = '';
-    try {
-      await send('/account/delete/confirm', {
-        requestId: deletionRequestId,
-        code: values.code,
-        confirmation: values.confirmation,
-      });
-      emailForm.reset();
-      showSuccess();
-    } catch (error) {
-      emailStatus.textContent = error instanceof Error ? error.message : 'Account deletion failed.';
-    } finally {
-      confirmCodeButton.disabled = false;
-      confirmCodeButton.textContent = 'Permanently delete account';
-    }
+  for (const form of forms) form.addEventListener('submit', submit);
+  emailForm.addEventListener('input', clearCode);
+  window.addEventListener('pagehide', () => {
+    pending?.abort();
+    pending = undefined;
+    setBusy(false);
+    clearAll();
   });
+  document.querySelector('#deletion-loading').hidden = true;
+  document.querySelector('.deletion-grid').hidden = false;
 })();
