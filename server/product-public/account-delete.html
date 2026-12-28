@@ -53,8 +53,9 @@
         <p>Use your Nine Below password or an accessible, verified email already linked to your account. If neither is available, see <a href="#deletion-help">other ways to verify</a>.</p>
       </div>
 
-      <div class="deletion-grid">
-        <form class="deletion-form" id="password-delete-form">
+      <p id="deletion-loading" role="status">If the forms do not load, enable JavaScript and refresh, or use the support options below.</p>
+      <div class="deletion-grid" hidden>
+        <form class="deletion-form" id="password-delete-form" method="post">
           <div>
             <h3>Player password</h3>
             <p>For accounts that have a Nine Below password.</p>
@@ -75,33 +76,35 @@
           <button class="button button--danger" type="submit">Permanently delete account</button>
         </form>
 
-        <form class="deletion-form" id="email-delete-form">
-          <div>
-            <h3>Verified linked email</h3>
-            <p>Use the verified email linked through Apple, Google, or Facebook. If you used Hide My Email with Apple, enter the relay address and make sure forwarding is active.</p>
-          </div>
-          <label>
-            <span>Display name</span>
-            <input name="displayName" minlength="2" maxlength="12" autocomplete="username" required>
-          </label>
-          <label>
-            <span>Verified email</span>
-            <input name="email" type="email" autocomplete="email" required>
-          </label>
-          <button class="button button--secondary" id="request-code-button" type="submit">Send verification code</button>
-          <div class="verification-fields" id="verification-fields" hidden>
+        <div class="deletion-form">
+          <form class="verification-fields" id="email-delete-form" method="post">
+            <div>
+              <h3>Verified linked email</h3>
+              <p>Use a verified email already linked to your player. Apple, Google, or Facebook sign-in may not provide one. If you used Hide My Email with Apple, enter the relay address and make sure forwarding is active.</p>
+            </div>
+            <label>
+              <span>Display name</span>
+              <input name="displayName" minlength="2" maxlength="12" autocomplete="username" required>
+            </label>
+            <label>
+              <span>Verified email</span>
+              <input name="email" type="email" autocomplete="email" required>
+            </label>
+            <button class="button button--secondary" id="request-code-button" type="submit">Send verification code</button>
+          </form>
+          <form class="verification-fields" id="verification-fields" method="post" hidden>
             <label>
               <span>Six-digit code</span>
-              <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6">
+              <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
             </label>
             <label>
               <span>Type DELETE to confirm</span>
-              <input name="confirmation" autocomplete="off" pattern="DELETE">
+              <input name="confirmation" autocomplete="off" pattern="DELETE" required>
             </label>
-            <button class="button button--danger" id="confirm-code-button" type="button">Permanently delete account</button>
-          </div>
+            <button class="button button--danger" id="confirm-code-button" type="submit">Permanently delete account</button>
+          </form>
           <p class="form-status" id="email-delete-status" role="status" aria-live="polite"></p>
-        </form>
+        </div>
       </div>
     </section>
 
@@ -118,6 +121,6 @@
       <a class="button button--primary" href="/">Return to Nine Below</a>
     </section>
   </main>
-  <script src="/brand/account-delete.js" defer></script>
+  <script src="/brand/account-delete.js?v=20261228-1" defer></script>
 </body>
 </html>
