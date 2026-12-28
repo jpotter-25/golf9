@@ -7,6 +7,74 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
+test('admin signup filters and moderation reasons stay in request bodies', async () => {
+  const js = (await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8')).replaceAll('\r', '');
+  const sent = [];
+  const term = 'sample & ?/#%';
+  const filters = { q: term, status: 'pending', platform: 'android', stage: 'selected' };
+  const values = { '#earlyAccessSearch': term, '#earlyAccessConsentFilter': filters.status,
+    '#earlyAccessPlatformFilter': filters.platform, '#earlyAccessStageFilter': filters.stage };
+  const context = {
+    FormData, URL, document: {
+      querySelector: id => ({ value: values[id] }),
+      createElement: () => ({ click() {} }),
+    },
+    prompt: () => term, confirm: () => true, selectedClub: { clubId: 'fixture' },
+    fetch: async (path, { method, body }) => {
+      sent.push([path, method, JSON.parse(body)]);
+      return { ok: true, json: async () => ({ signups: [] }), blob: async () => new Blob() };
+    },
+    loadClub() {}, loadRankedQueues() {}, renderEarlyAccessSignups() {},
+    status(message, type) { if (type === 'error') assert.fail(message); },
+  };
+  for (const name of ['api','earlyAccessQuery','loadEarlyAccessSignups','exportEarlyAccess','cancelRankedQueue','removeClubMember']) {
+    const start = js.indexOf((name === 'earlyAccessQuery' ? '' : 'async ') + 'function ' + name + '(');
+    const end = js.indexOf('\n}', start);
+    assert.ok(start > 0 && end > start);
+    runInNewContext(js.slice(start, end + 2), context);
+  }
+  await context.loadEarlyAccessSignups();
+  await context.exportEarlyAccess('google-play');
+  await context.cancelRankedQueue('user');
+  await context.removeClubMember('user');
+  assert.deepEqual(sent, [
+    ['/admin/api/early-access/signups/search', 'POST', filters],
+    ['/admin/api/early-access/export.csv', 'POST', { ...filters, format: 'google-play' }],
+    ['/admin/api/competitive/queues/user', 'DELETE', { reason: term }],
+    ['/admin/api/clubs/fixture/members/user', 'DELETE', { reason: term }],
+  ]);
+});
+
+test('admin lookups send text in POST bodies only, never to tester mutations', async () => {
+  const js = (await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8')).replaceAll('\r', '');
+  const requests = [];
+  const q = 'sample & ?/#%';
+  const context = {
+    FormData, document: { querySelector: id => id === '#showArchivedPlayers' ? { checked: true } : { value: q } },
+    fetch: async (url, {method, body}) => {
+      requests.push({url, method, data: JSON.parse(body)});
+      return { ok: true, json: async () => ({users: [], clubs: []}) };
+    },
+    renderPlayerResults() {}, renderClubResults() {}, renderLiveOpsTesterResults() {},
+    status(message) { assert.fail(message); },
+  };
+  const functions = ['api', 'searchPlayers', 'searchLiveOpsTesters', 'loadClubs'].map(name => {
+    const start = js.indexOf('async function ' + name + '(');
+    const end = js.indexOf('\n}', start);
+    assert.ok(start > 0 && end > start);
+    return js.slice(start, end + 2);
+  });
+  runInNewContext(functions.join('\n'), context);
+  await context.searchPlayers();
+  await context.searchLiveOpsTesters();
+  await context.loadClubs();
+  assert.deepEqual(requests, [
+    {url: '/admin/api/users/search', method: 'POST', data: { q, archived: true }},
+    {url: '/admin/api/live-ops/testers/search', method: 'POST', data: { q }},
+    {url: '/admin/api/clubs/search', method: 'POST', data: { q }},
+  ]);
+});
+
 test('erased signup rows are read-only and unsubscribe never submits unrelated form edits', async () => {
   const source = await readFile(path.resolve(testDir, '../admin-public/app.js'), 'utf8');
   const start = source.indexOf('function renderEarlyAccessSignups()');

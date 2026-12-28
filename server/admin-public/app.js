@@ -491,8 +491,8 @@ function startHealthPolling() {
 
 async function searchPlayers() {
   const q = document.querySelector('#playerSearch').value.trim();
-  const archived = document.querySelector('#showArchivedPlayers')?.checked ? '1' : '0';
-  const { users } = await api(`/users?q=${encodeURIComponent(q)}&archived=${archived}`);
+  const archived = !!document.querySelector('#showArchivedPlayers')?.checked;
+  const { users } = await api('/users/search', { method: 'POST', body: JSON.stringify({ q, archived }) });
   playerSearchResults = users || [];
   selectedPlayerBulkIds = new Set();
   renderPlayerResults();
@@ -1115,20 +1115,19 @@ async function saveEarlyAccessConfig(event) {
 }
 
 function earlyAccessQuery() {
-  const params = new URLSearchParams();
-  const values = {
+  return {
     q: document.querySelector('#earlyAccessSearch').value.trim(),
     status: document.querySelector('#earlyAccessConsentFilter').value,
     platform: document.querySelector('#earlyAccessPlatformFilter').value,
     stage: document.querySelector('#earlyAccessStageFilter').value,
   };
-  Object.entries(values).forEach(([key, value]) => { if (value) params.set(key, value); });
-  return params;
 }
 
 async function loadEarlyAccessSignups() {
   try {
-    const { signups } = await api(`/early-access/signups?${earlyAccessQuery()}`);
+    const { signups } = await api('/early-access/signups/search', {
+      method: 'POST', body: JSON.stringify(earlyAccessQuery()),
+    });
     earlyAccessSignupsCache = signups || [];
     renderEarlyAccessSignups();
   } catch (error) {
@@ -1215,10 +1214,11 @@ async function loadEarlyAccessSummaryOnly() {
 }
 
 async function exportEarlyAccess(format) {
-  const query = earlyAccessQuery();
-  if (format === 'google-play') query.set('format', 'google-play');
   try {
-    const response = await fetch(`/admin/api/early-access/export.csv?${query}`, { credentials: 'same-origin' });
+    const response = await fetch('/admin/api/early-access/export.csv', {
+      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...earlyAccessQuery(), format }),
+    });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.error || 'Export failed.');
@@ -2447,7 +2447,7 @@ async function scheduleLiveOps() {
 async function searchLiveOpsTesters() {
   const query = document.querySelector('#liveOpsTesterSearch').value.trim();
   try {
-    const data = await api(`/live-ops/testers?q=${encodeURIComponent(query)}`);
+    const data = await api('/live-ops/testers/search', { method: 'POST', body: JSON.stringify({ q: query }) });
     liveOpsTesterMatches = data.users || [];
     renderLiveOpsTesterResults();
   } catch (error) {
@@ -2900,7 +2900,7 @@ function renderRankedQueues(data) {
 async function cancelRankedQueue(userId) {
   const reason = prompt('Reason for audit log');
   if (!reason) return;
-  await api(`/competitive/queues/${encodeURIComponent(userId)}?reason=${encodeURIComponent(reason)}`, { method: 'DELETE' });
+  await api(`/competitive/queues/${encodeURIComponent(userId)}`, { method: 'DELETE', body: JSON.stringify({ reason }) });
   status('Queue entry cancelled.', 'ok');
   await loadRankedQueues();
 }
@@ -3360,7 +3360,7 @@ function fileToBase64(file) {
 
 async function loadClubs() {
   const q = document.querySelector('#clubSearch').value.trim();
-  const { clubs } = await api(`/clubs?q=${encodeURIComponent(q)}`);
+  const { clubs } = await api('/clubs/search', { method: 'POST', body: JSON.stringify({ q }) });
   clubSearchResults = clubs || [];
   selectedClubBulkIds = new Set();
   renderClubResults();
@@ -3625,7 +3625,7 @@ async function removeClubMember(userId) {
   if (!selectedClub || !confirm('Remove this member from the club?')) return;
   const reason = prompt('Reason for audit log');
   if (!reason) return;
-  await api(`/clubs/${selectedClub.clubId}/members/${userId}?reason=${encodeURIComponent(reason)}`, { method: 'DELETE' });
+  await api(`/clubs/${selectedClub.clubId}/members/${userId}`, { method: 'DELETE', body: JSON.stringify({ reason }) });
   await loadClub(selectedClub.clubId);
 }
 

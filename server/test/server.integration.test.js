@@ -507,6 +507,24 @@ test('early-access website confirms consent, onboards a controlled wave, sends a
     assert.match(supportSignups.signups[0].email, /^ea\*+@example\.com$/);
     assert.equal(supportSignups.signups[0].firstName, '');
     assert.equal(supportSignups.signups[0].platformEmail, '');
+    const filters = { q: 'example.com', status: 'confirmed', stage: '', platform: 'android' };
+    const filtered = (session, resource, body) => fetch(baseUrl + '/admin/api/early-access/' + resource, {
+      method: 'POST', headers: adminHeaders(session), body: JSON.stringify(body),
+    });
+    const read = await json(await filtered(support, 'signups/search', filters));
+    assert.deepEqual(read, supportSignups);
+    assert.equal((await filtered(support, 'export.csv', { ...filters, format: 'general' })).status, 403);
+    const exportCsv = data => filtered(admin, 'export.csv', data);
+    for (const bad of [{}, filters, { ...filters, format: 'other' }, { ...filters, q: [], format: 'general' },
+      { ...filters, platform: 'private-filter', format: 'general' }, { ...filters, status: undefined, format: 'general' }]) {
+      assert.equal((await exportCsv(bad)).status, 400);
+    }
+    const noMatch = await exportCsv({ ...filters, q: 'private-filter', format: 'general' });
+    assert.equal(noMatch.status, 200);
+    assert.equal((await noMatch.text()).trim().split('\n').length, 1);
+    const csv = await exportCsv({ ...filters, format: 'general' });
+    assert.match(await csv.text(), /early-access@example\.com/);
+    assert.ok(!(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8')).includes('private-filter'));
     const supportUpdate = await json(await fetch(`${baseUrl}/admin/api/early-access/signups/${signups.signups[0].signupId}`, {
       method: 'PATCH',
       headers: adminHeaders(support),
@@ -630,6 +648,9 @@ test('early-access website confirms consent, onboards a controlled wave, sends a
     assert.equal(googlePlayExport.status, 200);
     assert.match(googlePlayExport.headers.get('cache-control') || '', /no-store/);
     assert.match(await googlePlayExport.text(), /early-access@gmail\.com/);
+    const postExport = await exportCsv({ ...filters, format: 'google-play', stage: 'activated' });
+    assert.match(postExport.headers.get('cache-control'), /no-store/);
+    assert.equal((await postExport.text()).trim(), 'early-access@gmail.com');
     const finalSnapshot = await readFile(path.join(dataDir, 'auth-store.json'), 'utf8');
     assert.equal(finalSnapshot.includes(activatedPlayer.token), false);
     assert.equal(finalSnapshot.includes(inviteCode), false);
@@ -1641,6 +1662,44 @@ test('unconfigured Apple remains hidden and callbacks/challenges cannot bypass a
     assert.equal(callback.headers.get('referrer-policy'), 'no-referrer');
     assert.equal(callback.headers.get('location'), null);
   }, { APPLE_SIGN_IN_ENABLED: '0', SOCIAL_AUTH_TEST_MODE: '0' });
+});
+
+test('admin searches keep terms out of audit data and distinguish tester lookup from updates', async () => {
+  await withServer(async (baseUrl, dataDir) => {
+    const player = await signup(baseUrl, 'Lookup');
+    const headers = adminHeaders(await adminLogin(baseUrl));
+    const call = (path, data, auth = headers) => fetch(baseUrl + '/admin/api/' + path, {
+      headers: auth, ...(data && { method: 'POST', body: JSON.stringify(data) }),
+    });
+    const marker = 'synthetic-query-41';
+    const legacy = await call('users?q=' + marker);
+    assert.equal(legacy.status, 200);
+    assert.ok(!(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8')).includes(marker));
+    for (const resource of ['users', 'live-ops/testers', 'clubs']) {
+      const route = resource + '/search';
+      const query = { q: 'Lookup' };
+      assert.equal((await call(route, query, authHeaders(player.token))).status, 401);
+      assert.equal((await call(route, { q: [marker] })).status, 400);
+      const result = await call(route, query);
+      assert.match(result.headers.get('cache-control'), /no-store/);
+      const data = await json(result);
+      const old = await json(await call(resource + '?q=Lookup'));
+      const ids = x => x.users?.map(u => u.userId) ?? x.clubs.map(c => c.clubId);
+      assert.deepEqual(ids(data), ids(old));
+      if (data.users) assert.ok(ids(data).includes(player.user.userId));
+      const empty = await json(await call(route, { q: marker }));
+      assert.equal(ids(empty).length, 0);
+    }
+    assert.equal((await call('users/search', { q: '', archived: 'false' })).status, 400);
+    assert.equal((await json(await call('users/search', { q: 'Lookup', archived: true }))).users.length, 0);
+    const { audit } = await json(await call('audit'));
+    const events = audit.filter(e => e.action === 'admin.users.search');
+    assert.equal(events.length, 5);
+    assert.ok(events.every(e => !Object.hasOwn(e.details, 'query')));
+    assert.deepEqual(events[0].details, { filtered: true, archived: true });
+    assert.ok(!audit.some(e => e.action === 'admin.live_ops.testers.update'));
+    assert.ok(!(await readFile(path.join(dataDir, 'auth-store.json'), 'utf8')).includes(marker));
+  }, { SEED_ADMIN_ACCOUNT: '1', ADMIN_EMAIL_TEST_MODE: '1', PUSH_TEST_MODE: '1' });
 });
 
 test('admin console supports MFA login, audited player ops, support tickets, and bans', async () => {

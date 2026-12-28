@@ -250,6 +250,9 @@ import {
 import {
   adminEarlyAccessCampaigns,
   adminEarlyAccessSignups,
+  EARLY_ACCESS_CONSENT_STATUSES,
+  EARLY_ACCESS_PLATFORMS,
+  EARLY_ACCESS_TESTER_STAGES,
   canDeliverEarlyAccess,
   currentQueueRecipient,
   cancelEarlyAccessCampaign,
@@ -5559,8 +5562,26 @@ app.post('/admin/api/live-ops/forfeit', requireAdmin(adminStore, 'availability:w
   }
 });
 
-app.get('/admin/api/live-ops/testers', requireAdmin(adminStore, 'availability:read'), (req, res) => {
-  const query = String(req.query.q || '').trim().toLowerCase();
+// Older consoles can still send GET. Keep new search text out of URLs and
+// keep read-only requests separate from writes such as POST /live-ops/testers.
+function registerAdminSearch(resource, permission, handler) {
+  const path = '/admin/api/' + resource;
+  const gate = requireAdmin(adminStore, permission);
+  function search(req, res) {
+    const post = req.method === 'POST';
+    const q = post ? req.body?.q : req.query.q ?? '';
+    const archived = post ? req.body?.archived : req.query.archived === '1';
+    if (typeof q !== 'string' || (archived !== undefined && typeof archived !== 'boolean')) {
+      return res.status(400).json({ error: 'Invalid search filter.' });
+    }
+    return handler(req, res, q, archived === true);
+  }
+  app.get(path, gate, search);
+  app.post(path + '/search', gate, search);
+}
+
+registerAdminSearch('live-ops/testers', 'availability:read', (req, res, q) => {
+  const query = q.trim().toLowerCase();
   const matches = activePlayerAccounts()
     .filter(user => !query
       || user.displayName.toLowerCase().includes(query)
@@ -5736,11 +5757,11 @@ app.post('/admin/api/admins/:adminId/sessions/revoke', requireAdmin(adminStore, 
   return res.json({ ok: true, revokedSessions });
 });
 
-app.get('/admin/api/users', requireAdmin(adminStore, 'users:read'), (req, res) => {
-  writeAudit(adminStore, req, req.admin.admin, 'admin.users.search', {}, { query: String(req.query.q || ''), archived: req.query.archived === '1' });
+registerAdminSearch('users', 'users:read', (req, res, q, archived) => {
+  writeAudit(adminStore, req, req.admin.admin, 'admin.users.search', {}, { filtered: !!q.trim(), archived });
   saveStore();
-  return res.json({ users: adminUserList(users, rankedSeason, req.query.q, rankedConfig(), {
-    archived: req.query.archived === '1',
+  return res.json({ users: adminUserList(users, rankedSeason, q, rankedConfig(), {
+    archived,
     includeDevices: adminHasPermission(req.admin.admin, 'users:deviceRead'),
   }) });
 });
@@ -6577,7 +6598,7 @@ app.delete('/admin/api/competitive/queues/:userId', requireAdmin(adminStore, 'co
 });
 
 app.get('/admin/api/rooms', requireAdmin(adminStore, 'metrics:read'), (_req, res) => res.json({ rooms: [...rooms.values()].map(roomSummary) }));
-app.get('/admin/api/clubs', requireAdmin(adminStore, 'metrics:read'), (req, res) => res.json({ clubs: adminClubSummaries(req.query.q) }));
+registerAdminSearch('clubs', 'metrics:read', (_req, res, q) => res.json({ clubs: adminClubSummaries(q) }));
 
 app.post('/admin/api/clubs/bulk', requireAdmin(adminStore, 'clubs:write'), (req, res) => {
   const action = String(req.body?.action || '').trim();
@@ -6909,14 +6930,33 @@ app.patch('/admin/api/early-access/config', requireAdmin(adminStore, 'earlyAcces
   return res.json({ config });
 });
 
-app.get('/admin/api/early-access/signups', requireAdmin(adminStore, 'earlyAccess:read'), (req, res) => {
+// A missing POST filter must not silently turn a filtered export into a full export.
+function earlyAccessFilters(req, res, next) {
+  const post = req.method === 'POST';
+  const filters = post ? req.body : req.query;
+  const valid = (value, allowed) => value === '' || (!post && value === undefined) || allowed.includes(value);
+  if (!filters || (post && !req.is('application/json')) ||
+      ((post || filters.q !== undefined) && typeof filters.q !== 'string') ||
+      !valid(filters.status, EARLY_ACCESS_CONSENT_STATUSES) ||
+      !valid(filters.platform, EARLY_ACCESS_PLATFORMS) ||
+      !valid(filters.stage, EARLY_ACCESS_TESTER_STAGES)) {
+    return res.status(400).json({ error: 'Invalid signup filters.' });
+  }
+  res.locals.signupFilters = filters;
+  return next();
+}
+
+function readAdminSignups(req, res) {
   return res.json({
-    signups: adminEarlyAccessSignups(earlyAccessStore, req.query, {
+    signups: adminEarlyAccessSignups(earlyAccessStore, res.locals.signupFilters, {
       env: process.env,
       includePii: adminHasPermission(req.admin.admin, 'earlyAccess:piiRead'),
     }),
   });
-});
+}
+const canReadSignups = requireAdmin(adminStore, 'earlyAccess:read');
+app.get('/admin/api/early-access/signups', canReadSignups, earlyAccessFilters, readAdminSignups);
+app.post('/admin/api/early-access/signups/search', canReadSignups, earlyAccessFilters, readAdminSignups);
 
 app.patch('/admin/api/early-access/signups/:signupId', requireAdmin(adminStore, 'earlyAccess:write'), async (req, res) => {
   const reason = cleanAdminReason(req.body?.reason);
@@ -6953,18 +6993,25 @@ app.post('/admin/api/early-access/signups/:signupId/erase', requireAdmin(adminSt
   return res.json(result);
 });
 
-app.get('/admin/api/early-access/export.csv', requireAdmin(adminStore, 'earlyAccess:export'), (req, res) => {
-  const csv = earlyAccessCsv(earlyAccessStore, req.query, { env: process.env });
+function exportAdminSignups(req, res) {
+  const filters = res.locals.signupFilters;
+  if ((req.method === 'POST' || filters.format !== undefined) && !['general', 'google-play'].includes(filters.format)) {
+    return res.status(400).json({ error: 'Invalid export format.' });
+  }
+  const csv = earlyAccessCsv(earlyAccessStore, filters, { env: process.env });
   writeAudit(adminStore, req, req.admin.admin, 'admin.early_access.export', {}, {
-    format: req.query.format === 'google-play' ? 'google-play' : 'general',
-    platform: String(req.query.platform || ''),
-    status: String(req.query.status || ''),
+    format: filters.format || 'general',
+    platform: filters.platform || '',
+    status: filters.status || '',
   });
   saveStore();
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="nine-below-early-access-${req.query.format === 'google-play' ? 'google-play' : 'signups'}.csv"`);
+  res.setHeader('Content-Disposition', `attachment; filename="nine-below-early-access-${filters.format === 'google-play' ? 'google-play' : 'signups'}.csv"`);
   return res.send(csv);
-});
+}
+const canExportSignups = requireAdmin(adminStore, 'earlyAccess:export');
+app.get('/admin/api/early-access/export.csv', canExportSignups, earlyAccessFilters, exportAdminSignups);
+app.post('/admin/api/early-access/export.csv', canExportSignups, earlyAccessFilters, exportAdminSignups);
 
 app.get('/admin/api/early-access/campaigns', requireAdmin(adminStore, 'earlyAccess:send'), (_req, res) => {
   return res.json({ campaigns: adminEarlyAccessCampaigns(earlyAccessStore) });
